@@ -290,6 +290,27 @@ class Block(HCBlockMixin):
         self._flat_order = order
         self._cpu_refs = {self._wkey(o, n): t for (o, n, t) in paths}
 
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def weight_bytes(self) -> list[int]:
+        """Checkpoint bytes of each streamed tensor, in _weight_paths() order.
+
+        A DeepSeek tensor is read whole from the shard, so the tensor's own size IS the
+        checkpoint size (there is no fp32 placeholder here, the tensors are read lazily).
+        """
+        return [int(t.numel()) * int(t.element_size()) for _o, _n, t in self._weight_paths()]
+
+    def engine_step(self, hidden, start_pos: int, pre_mix, *, positions=None, context=None):
+        """One layer step under the engine contract; DeepSeek takes no step context."""
+        return self.forward(hidden, start_pos, pre_mix, positions=positions)
+
+    def last_routing(self) -> list[int] | None:
+        """The experts this layer routed to on its last step, or None."""
+        moe = getattr(self, "ffn", None)
+        return getattr(moe, "_last_ids", None) if moe is not None else None
+
     def to(self, device, streamed: bool = False):
         """Move/preload this block's weights.
 

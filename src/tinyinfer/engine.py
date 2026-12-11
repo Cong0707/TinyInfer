@@ -27,6 +27,25 @@ import torch
 import torch.nn.functional as F
 
 
+def _hardware_from_capacity(cap) -> "Hardware":
+    """Turn a stated capacity into the planner's view of the machine.
+
+    Nothing is detected here: the sizes are exactly what the caller (or the adapter) said
+    this run may use. Only bandwidths, which no one can decide, come from measurement.
+    """
+    from .resources import Card, Hardware
+
+    GB = 1 << 30
+    cards = [Card(index=d.index, name=d.name, total_gb=d.vram_bytes / GB,
+                  free_gb=d.vram_bytes / GB) for d in cap.devices]
+    if not cards:
+        cards = [Card(index=0, name="stated", total_gb=cap.vram_bytes / GB,
+                      free_gb=cap.vram_bytes / GB)]
+    return Hardware(name="stated", vram_gb=cap.vram_bytes / GB,
+                    ram_gb=cap.ram_bytes / GB, ram_avail_gb=cap.ram_bytes / GB,
+                    cards=cards)
+
+
 class Engine:
     @classmethod
     def from_hf(cls, source: str | Path, **kwargs) -> "Engine":
@@ -42,6 +61,23 @@ class Engine:
         (via open_adapter) once network downloads are acceptable.
         """
         return cls(open_adapter(source), **kwargs)
+
+    def _capacity_from_adapter(self, adapter):
+        """Ask the adapter what this deployment may use; fall back to the machine.
+
+        The adapter is the only object allowed to look at a device for planning purposes.
+        """
+        from .capacity import Capacity
+
+        model = getattr(adapter, "model", adapter)
+        provider = getattr(model, "capacity", None) or getattr(adapter, "capacity", None)
+        if callable(provider):
+            got = provider()
+            if got is not None:
+                return Capacity.from_spec(got)
+        raise RuntimeError(
+            f"{type(adapter).__name__} does not state a capacity; pass capacity=... to "
+            "Engine explicitly (the engine does not decide how much hardware it may use)")
 
     def close(self) -> None:
         """释放这个引擎占住的一切，之后可以再建一个。
@@ -167,7 +203,14 @@ class Engine:
         gpu_layers: int | None = None,
         layers: list[int] | None = None,
         head_on_cpu: bool = False,
+        capacity=None,
     ):
+        """capacity: how much VRAM/RAM this run may use.
+
+        None means "ask the adapter". A Capacity (or "vram=6,ram=32", or a dict) states it
+        instead, and then no device is consulted for planning: the numbers given are the
+        numbers used, and an over-large claim fails at allocation with the driver's error.
+        """
         # ONE engine per machine: the engine claims a large pinned host pool and the
         # whole GPU, so a second instance doubles the RAM (the box swaps) and on Windows
         # makes later cudaMalloc calls fail. Refuse before reading or allocating anything
@@ -177,6 +220,19 @@ class Engine:
         self._engine_lock = EngineLock().acquire()
         self.layer_ids = list(layers) if layers is not None else None
         self.device = device
+        self.hashes = None
+        self.adapter = open_adapter(adapter) if isinstance(adapter, str) else adapter
+        from .protocol import check_adapter
+
+        check_adapter(self.adapter)
+        self.family = (getattr(self.adapter, "family", "")
+                       or self.adapter.load_config().arch_family())
+        self.cfg = self.adapter.load_config()
+        from .capacity import Capacity as _Capacity
+
+        self.capacity = (_Capacity.from_spec(capacity) if capacity is not None
+                         else self._capacity_from_adapter(self.adapter))
+        self.store = self.adapter.store
         # Every visible card is probed and pooled, unconditionally. There is no separate
         # single-GPU code path: one card is simply the case where the device list has one
         # entry, so placement, addressing and the expert slot split all run the same code
@@ -190,19 +246,29 @@ class Engine:
         self.pool = None
         self.placement = None
         if str(device).startswith("cuda"):
+            # The device list comes from the capacity, not from a probe: a run told it may
+            # use 6GB on a 24GB card must plan against 6GB, and a run told it may use the
+            # whole machine must not be silently reduced by whatever the desktop is using.
             try:
-                from .tp import Pool, Placement, probe_devices
+                from .tp import Device, Pool, Placement
 
-                self.devices = probe_devices()
-                if self.devices:
-                    self.pool = Pool(self.devices)
-                    self.placement = Placement(self.pool)
-                    desc = ", ".join(
-                        f"cuda:{d.index} {d.name} {d.free >> 30}GiB free "
-                        f"({d.bandwidth / 1e9:.0f} GB/s)" for d in self.devices)
-                    print(f"[tinyinfer] GPU pool ({len(self.devices)}): {desc}", flush=True)
+                caps = self.capacity.devices
+                if caps:
+                    self.devices = [Device(index=d.index, name=d.name,
+                                           total=d.vram_bytes, free=d.vram_bytes,
+                                           bandwidth=0.0) for d in caps]
+                else:
+                    # A single undivided budget: one logical card of that size.
+                    self.devices = [Device(index=0, name=str(device), total=self.capacity.vram_bytes,
+                                           free=self.capacity.vram_bytes, bandwidth=0.0)]
+                self.pool = Pool(self.devices)
+                self.placement = Placement(self.pool)
+                desc = ", ".join(f"cuda:{d.index} {d.name} {d.free >> 30}GiB "
+                                 f"({d.bandwidth / 1e9:.0f} GB/s)" for d in self.devices)
+                print(f"[tinyinfer] GPU pool ({len(self.devices)}) from stated capacity: {desc}",
+                      flush=True)
             except Exception as _tp_exc:
-                print(f"[tinyinfer] GPU probe skipped ({_tp_exc!r})", flush=True)
+                print(f"[tinyinfer] GPU pool unavailable ({_tp_exc!r})", flush=True)
         self._layer_dev: dict[int, int] = {}
         self._expert_dev: dict[tuple[int, int], int] = {}
         # Padding token for batched prefill. Right padding relies on the causal mask, so
@@ -216,16 +282,11 @@ class Engine:
                 _p = getattr(tokenizer, "eos_token_id", None)
             if _p is not None:
                 self.pad_id = int(_p)
-        self.hashes = None
-        self.adapter = open_adapter(adapter) if isinstance(adapter, str) else adapter
-        # the architecture family drives the two branches the engine cannot abstract away
-        # (how a layer is built, and how its KV is stored)
-        try:
-            self.family = self.adapter.load_config().arch_family()
-        except Exception:
-            self.family = getattr(self.adapter, "family", "")
-        self.cfg = self.adapter.load_config()
-        self.store = self.adapter.store
+        # The contract is checked ONCE, here, so a half-wired model fails at the door with
+        # a list of what it is missing instead of at layer 23 with an AttributeError.
+        from .protocol import check_adapter
+
+        check_adapter(self.adapter)
         # tier first: the hardware plan reserves MTP when the tier enables speculation
         if isinstance(tier, str):
             from .tiers import plan as _tier_plan
@@ -301,7 +362,6 @@ class Engine:
         import os as _os2
         _os2.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         # hardware-derived plan (VRAM/RAM budget -> resident layers, slots, cache, chunk)
-        from .resources import detect as _detect_hw
         from .resources import model_profile as _model_profile
         if device != "cpu":
             # measure the checkpoint: per-layer / expert / embed / head bytes come from
@@ -326,7 +386,26 @@ class Engine:
                               flush=True)
                 except Exception:
                     self._calib = None
-                _prof = _model_profile(ShardIndex(self.store.model_dir))
+                _idx = getattr(self.store, "index", None)
+                if _idx is None or not callable(getattr(_idx, "region", None)):
+                    _idx = ShardIndex(self.store.model_dir)
+                _specs = self.adapter.expert_tensor_specs()
+                if _specs:
+                    _idx.configure_packed_experts(_specs)
+                _markers = (".ffn.experts.",)
+                if _specs:
+                    # A packed layout's expert tensors may or may not include an
+                    # "experts" path component. Match only the path below the layer
+                    # placeholder, not the prefix (which is often just "layers" and
+                    # would incorrectly exclude every transformer layer).
+                    _markers = tuple(s["name"].partition(".{layer}.")[2]
+                                     for s in _specs if ".{layer}." in s["name"])
+                _prof = _model_profile(
+                    _idx,
+                    embed_key=self.adapter.embed_key,
+                    head_key=self.adapter.head_key or self.adapter.embed_key,
+                    expert_markers=_markers,
+                    row_read_markers=self.adapter.row_read_markers())
                 self._model_prof = _prof
                 if _prof is not None:
                     # routing width decides whether the expert pool can cover the experts
@@ -344,7 +423,7 @@ class Engine:
                     # 独立的 1.23GB 权重。规划器以前按 tied 处理，只算了一份，
                     # 于是 8GB 卡上 resident 多给了 5 层，40 层模型连槽位 arena
                     # 都分配不出来（!handles_ INTERNAL ASSERT）。
-                    _prof["tied_head"] = (getattr(self.adapter, "head_key", "x") is None
+                    _prof["tied_head"] = (self.adapter.head_key is None
                                           or bool(getattr(self.cfg, "tie_word_embeddings",
                                                           False)))
             except Exception:
@@ -380,7 +459,9 @@ class Engine:
             from . import planner as _pm
             from . import tuning as _tun
 
-            _hw = _detect_hw()
+            # Hardware comes from the stated capacity. Only the BANDWIDTH is measured,
+            # because throughput is a property of the machine that nobody can decide.
+            _hw = _hardware_from_capacity(self.capacity)
             _bw = _hw.bandwidth(_cal, model_dir=_mdir)
             # 把实测带宽缓存进 tuning.json，下次启动不再测（测一次约 1 秒）
             try:
@@ -398,6 +479,9 @@ class Engine:
             # 多种副本的情况，按名字求和会把同一层算成两种大小（实测 40/40 层都与
             # `_weight_paths()` 实际打包字节不同）。规划器只吃这一份实测值。
             _geo["layer_bytes_by_id"] = self._measure_layer_bytes()
+            _layer_sizes = tuple(int(n) for n in _geo["layer_bytes_by_id"].values())
+            _geo["layer_bytes"] = sum(_layer_sizes) / len(_layer_sizes)
+            _geo["max_layer_bytes"] = max(_layer_sizes)
             # 字段名按 TinyConfig 的真实定义取（不是 HF 的 num_experts_per_tok）。
             # 取错会导致 topk=0 -> 目标函数里 expert_s 恒为 0 -> 求解器不给槽位，
             # 而它自己不会报错（0 是合法输入），只会解出 resident 拉满的解。
@@ -409,11 +493,13 @@ class Engine:
             # 规划器的 used_bytes 要把 rope 表算进显存预算（本机两张各 268.4MB）。
             # 这两个量只有 config 知道 —— 曾经在规划器里写「拿不到就按 0.54GB
             # 兜底」，那是本机的实测值，给别的模型完全不成立。
-            _geo["max_position_embeddings"] = int(
-                getattr(self.cfg, "max_position_embeddings", 0) or 0)
-            _geo["rotary_dim"] = int(
-                getattr(self.cfg, "qk_rope_head_dim", 0)
-                or getattr(self.cfg, "rotary_dim", 0) or 0)
+            # Fixed VRAM the MODEL allocates once (rope tables and the like). It is a
+            # model property: DeepSeek materialises two full tables of
+            # max_position x rotary_dim, while Qwen4 computes m-RoPE from inv_freq every
+            # step and allocates none. The planner used to derive this from the config
+            # for every model, so it reserved 537MB that Qwen4 never allocates and had
+            # to squeeze expert slots to pay for it.
+            _geo["runtime_state_bytes"] = int(self.adapter.runtime_state_bytes())
             # **求解前先测出「引擎自身的运行时开销」。**
             #
             # 规划器需要知道 workspace、cuBLAS handle、分配器碎片一共占多少，
@@ -473,15 +559,14 @@ class Engine:
                     "Engine: cannot measure the runtime VRAM overhead ",
                     f"({_exc!r}). The planner needs it to decide whether a layout ",
                     "fits; there is no constant to fall back to.") from _exc
-            # 求解只使用这一份容量快照，不在候选枚举中反复询问驱动。
-            _cal["usable_vram_bytes"] = sum(
-                torch.cuda.mem_get_info(card.index)[0] + torch.cuda.memory_allocated(card.index)
-                for card in _hw.cards)
+            # The solver reads exactly one capacity snapshot: the stated budget. It is not
+            # corrected by what the driver reports, because a caller who capped the run at
+            # 6GB asked for a 6GB plan even on a 24GB card.
+            _cal["usable_vram_bytes"] = int(_hw.vram_gb * (1 << 30))
             # 主机余量也只采样一次：规划出的池子必须能在同一快照下分配成功，
             # 否则两次读数之间的系统抖动会让一个合法布局在分配时被拒绝。
-            from .budget import physical_available as _host_available
 
-            _geo["host_available_bytes"] = int(_host_available())
+            _geo["host_available_bytes"] = int(self.capacity.ram_bytes)
             if self._model_prof is not None:
                 # 规划输入和分配入口共用同一个快照字段。
                 self._model_prof["host_available_bytes"] = _geo["host_available_bytes"]
@@ -495,10 +580,10 @@ class Engine:
             print("[tinyinfer] layout: %d 层常驻 / %d 层流式，%d 个专家槽位"
                   % (self.hw_plan.resident, self.hw_plan.stream_layers,
                      self.hw_plan.slots), flush=True)
-            # a model that keeps materialised layers needs its ceiling now, not on the
-            # first block() call: the plan already knows the host budget
-            if getattr(self.adapter, "family", "") == "qwen3_5":
-                self._size_qwen_cache()
+            # A model that keeps materialised layers needs its ceiling now, not on the
+            # first block() call: the plan already knows the host budget. The adapter
+            # decides what to do with it; the engine does not know which models care.
+            self.adapter.plan_applied(self.hw_plan)
             if not getattr(self.hw_plan, "fits", True) and self.device != "cpu":
                 # Refuse loudly instead of OOMing after the first prefill chunk. The
                 # streaming skeleton alone (ring + workspace + tables) does not fit.
@@ -507,6 +592,12 @@ class Engine:
                     "The engine needs a card that can hold at least the streaming ring "
                     "plus the tilelang workspace; see docs/README.md.")
         self.host_pool = self._allocate_host_pool() if self.hw_plan is not None else None
+        # A model whose state lives inside itself (Qwen's hybrid linear/full attention
+        # cache) returns it from make_kv; a model whose state the engine owns returns None.
+        self._model_cache = None
+        _kv = self.adapter.make_kv(0)
+        if _kv is not None:
+            self._model_cache = _kv
         if (expert_store is None and self.cfg.n_routed_experts > 0
                 and self.hw_plan is not None and self.tier.level >= OptLevel.BALANCED):
             # production tiers own their ExpertStore (RAM cache + VRAM slots)
@@ -526,8 +617,10 @@ class Engine:
                 if _slots:
                     from .deepseek.gemv_fp4_marlin import set_cache_capacity
                     set_cache_capacity(_slots)
+                _specs_hook = getattr(self.adapter, "expert_tensor_specs", None)
+                _specs = _specs_hook() if callable(_specs_hook) else None
                 self.expert_store = ExpertStore.from_store(
-                    self.store,
+                    self.store, expert_specs=_specs,
                     slot_arena=bool(getattr(self.tier, "slot_arena", False)),
                     # parallel reads saturate the device around QD=8-16; scale with the
                     # core count instead of pinning a machine-specific thread count
@@ -613,19 +706,21 @@ class Engine:
         # 所以默认开启（TI_WARM=0 可关），而不是等第一个请求才动手 ——
         # 那会把启动后的空闲期白白浪费掉。
         _warm_env = __import__("os").environ.get("TI_WARM", "1")
-        if (self.expert_store is not None
-                and device != "cpu"
-                and _warm_env != "0"):
-            try:
-                from .expert_tiers import ExpertTierManager
+        # The tier manager is the slot supply, not just a warm-up thread: any model that
+        # asks for experts per token needs it. Warming is a separate decision, so it is
+        # started below rather than gating the manager's existence on TI_WARM.
+        if self.expert_store is not None and device != "cpu":
+            from .expert_tiers import ExpertTierManager
 
-                _nl = int(getattr(self.cfg, "n_layers", 40))
-                _ne = int(getattr(self.cfg, "n_routed_experts", 0) or 384)
-                # 分级管理器由引擎创建（整机只有一个），MoE 通过 store 拿同一个。
-                _mgr = self.expert_store._tier_mgr = ExpertTierManager(
-                    self.expert_store, n_layers=_nl, n_experts=_ne,
-                    device=str(device), warm=False)
-                if _mgr.start_warm():
+            _nl = int(getattr(self.cfg, "n_layers", 40))
+            _ne = int(getattr(self.cfg, "n_routed_experts", 0) or 384)
+            _mgr = self.expert_store._tier_mgr = ExpertTierManager(
+                self.expert_store, n_layers=_nl, n_experts=_ne,
+                device=str(device), warm=False)
+            _mgr.topk = self.cfg.n_activated_experts
+            self._tier_mgr = _mgr
+            try:
+                if _warm_env != "0" and _mgr.start_warm():
                     print(f"[tinyinfer] warming {_nl}x{_ne} experts into RAM "
                           f"(background, not on the critical path)", flush=True)
                 # 把「这套配置够不够」直接说出来。这是用户判断该不该调 topk 的
@@ -643,7 +738,7 @@ class Engine:
                           f"TI_TOP_K=N can trade quality for IO here", flush=True)
                 elif _have:
                     print(f"[tinyinfer] expert slots cover a full decode step "
-                          f"({_have}/{_need_step}); steady-state fetch is zero", flush=True)
+                          f"({_have}/{_need_step}); fetches depend on router reuse", flush=True)
             except Exception as _we:
                 print(f"[tinyinfer] warm-up skipped ({_we!r})", flush=True)
         if __import__("os").environ.get("TI_NO_SLOTS") == "1":
@@ -696,7 +791,9 @@ class Engine:
             # the whole layer (measured: 4 x 150ms x 38 layers = 24s of a 29s forward).
             self.small_ops_on_cpu = (small_op_on_cpu(self.gpu_layers, self.max_layers)
                                      and __import__("os").environ.get("TI_HC_GPU") != "1")
-        if self.device != "cpu" and self.tier.level < OptLevel.AGGRESSIVE:
+        planned_balanced = (self.tier.level == OptLevel.BALANCED
+                            and getattr(self.adapter, "allows_balanced_streaming", False))
+        if self.device != "cpu" and self.tier.level < OptLevel.AGGRESSIVE and not planned_balanced:
             # Reference-project behaviour: put the whole model on the device, like vLLM --
             # no streaming, no partial residency. The original comment assumed "if it does
             # not fit, the OOM is the answer", but on Windows WDDM does not fail: it pages
@@ -725,18 +822,14 @@ class Engine:
                 _n_exp = _exp_b = 0
             _expert_total = self.max_layers * _n_exp * _exp_b
             if _per_layer > 0:
-                _need = self.max_layers * _per_layer + _expert_total
-                _free = 0
-                try:
-                    _free, _total = torch.cuda.mem_get_info()
-                except Exception:
-                    _free = 0
+                _free = self.capacity.vram_bytes
                 # Leave room for the KV cache, the head and the prefill workspace. A flat
                 # 8% was not enough: 6.4GiB of layers against 6.9GiB free passed the test
                 # and still had only ~0.5GiB for a KV cache that needs several GiB on a
                 # long context. Reserve 2GiB outright, which keeps the check honest on a
                 # small card while the large cards this tier targets are unaffected.
                 _budget = int(_free - 2 * 2**30)
+                _need = self.max_layers * _per_layer + _expert_total
                 if _need > _budget:
                     raise RuntimeError(
                         f"tier {self.tier.level.name} keeps the whole checkpoint resident "
@@ -744,8 +837,7 @@ class Engine:
                         f"{_need / 2**30:.0f} GiB "
                         f"({self.max_layers} layers x {_per_layer / 2**20:.0f} MiB"
                         f"{f' + {self.max_layers * _n_exp} experts' if _expert_total else ''}) "
-                        f"against {_free / 2**30:.1f} GiB free. Windows would page the "
-                        f"overflow instead of failing, which runs at roughly half speed. "
+                        f"against {_free / 2**30:.1f} GiB of the stated capacity. "
                         f"Use OptLevel.AGGRESSIVE, which streams layers and experts.")
             self.gpu_layers = self.max_layers
             print(f"[tinyinfer] tier {self.tier.level.name}: all {self.max_layers} layers "
@@ -835,7 +927,7 @@ class Engine:
         # embed(1.3GB) / norm / head(1.3GB) 是启动时最重的三次读盘，互不依赖。
         # 串行读它们就是启动阶段单核 100% 的来源之一（py-spy 停在 ShardStore.get）。
         from concurrent.futures import ThreadPoolExecutor as _TPE3
-        _keys = [self.adapter.embed_key, self.adapter.norm_key]
+        _keys = list(dict.fromkeys((self.adapter.embed_key, self.adapter.norm_key)))
         _vals = {}
         def _rd(_k):
             return _k, self.store.get(_k)
@@ -844,7 +936,10 @@ class Engine:
                 _vals[_k] = _v
         _emb = _vals[self.adapter.embed_key]
         self.embed = _emb if self.embed_on_cpu else _emb.to(device)
-        self.out_norm = _vals[self.adapter.norm_key].to(device)
+        self.out_norm = (_vals[self.adapter.norm_key].to(device)
+                         if self.adapter.norm_key != self.adapter.embed_key else self.embed)
+        self._embed_tokens = getattr(self.adapter, "embed_tokens", None)
+        self._project_head = getattr(self.adapter, "head_logits", None)
         # the output head is the largest single tensor: off-VRAM it costs ~40ms/token but
         # frees 1.3GB. A tied checkpoint has no separate head, so reuse the embedding.
         head_key = self.adapter.head_key
@@ -854,8 +949,10 @@ class Engine:
                             and not self.head_gpu)
         if head_key is None:
             self.head = self.embed
-        elif self.head_on_cpu:
+        elif self.head_on_cpu or self._project_head is not None:
             self.head = self.store.get(head_key)
+            if not self.head_on_cpu:
+                self.head = self.head.to(device)
         else:
             _hd = self.store.get(head_key).to(device)
             # 这个 checkpoint 的 head 和 embed 是**同一张表的两份拷贝**（形状
@@ -1264,16 +1361,25 @@ class Engine:
         代替 —— 同一个权重在 checkpoint 里可能有几份不同精度的副本，只有
         `_weight_paths()` 知道这次实际加载的是哪一份。
         """
+        from .protocol import check_layer
+
         alignment = 256
         sizes = {}
         for layer in range(int(self.cfg.n_layers)):
-            block = Block(self.store, layer, self.cfg)
-            total = 0
-            for _, _, tensor in block._weight_paths():
-                total += (int(tensor.numel()) * tensor.element_size() + alignment - 1) // alignment * alignment
+            # Every model is measured the same way: ask its layer for the checkpoint bytes
+            # of the tensors the engine will stream. The number never comes from
+            # numel x element_size, because a skeleton may hold an fp32 placeholder for a
+            # bf16 payload (measured: a 65536-byte tensor reserved 131072).
+            block = self.adapter.build_layer(layer, self.cfg)
+            if layer == 0:
+                check_layer(block, type(self.adapter).__name__)
+            total = sum((int(n) + alignment - 1) // alignment * alignment
+                        for n in block.weight_bytes())
+            if total <= 0:
+                raise RuntimeError(f"layer {layer}: no streamed weight bytes")
             sizes[layer] = total
             del block
-        if not sizes or min(sizes.values()) <= 0:
+        if not sizes:
             raise RuntimeError("layer weight measurement produced an empty layer set")
         return sizes
 
@@ -1282,109 +1388,60 @@ class Engine:
             self._plan_experts()   # config is live by the first call; plans once
         b = self._blocks.get(layer_id)
         if b is None:
-            # The adapter decides how a layer is built. DeepSeek layers need the expert
-            # store, quantisation, the compressor runtime and hyper-connection hooks;
-            # Qwen layers need none of that. Keeping the branch here is what lets both
-            # use the engine's streaming, residency and graph without a second engine.
-            if getattr(self.adapter, "family", "") == "qwen3_5":
-                # Tell the adapter how many materialised layers this machine can keep.
-                # The plan already solved for the host budget; without this the adapter
-                # would either hold every layer (47GB for the 27B, more than the box has)
-                # or re-read each one from disk on every token.
-                self._size_qwen_cache()
-                b = self.adapter.build_block(layer_id, self.cfg)
-                # Do NOT keep it in self._blocks. A DeepSeek block is a stub whose weights
-                # are read per tensor from disk, so holding all 40 costs nothing; a Qwen
-                # layer that has been materialised holds its real weights (731MB for the
-                # 27B), and caching all 64 would need 47GB -- which is what filled the
-                # machine's memory. The adapter owns Qwen's bounded cache instead.
-                if layer_id < self.gpu_layers and self.device != "cpu":
-                    b.to(self._gpu_for_layer(layer_id))
-                return b
-            b = Block(self.store, layer_id, self.cfg, expert_store=self.expert_store,
-                      quant=self.tier.keep_weights_quantized, hashes=self.hashes,
-                      # resident layers never leave the card, so their fp8 weight dequantisations are worth
-                      # keeping (the per-token dequant of wo_a and of the shared expert is ~80ms
-                      # across 40 layers)
-                      cache_wo_a=(layer_id < self.gpu_layers and self.device != "cpu"),
-                      cache_shared_bf16=(layer_id < self.gpu_layers and self.device != "cpu"),
-                      expert_topk=self.tier.expert_topk, kv_quant=self._kv_quant,
-                      rt=self._rt_for(layer_id), tp=getattr(self, "tp", None),
-                      plan_fn=self._tensor_plan)
-            b.hc_post_on_cpu = getattr(self, "small_ops_on_cpu", False)
-            ffn = getattr(b, "ffn", None)
-            if ffn is not None:
-                # Expert parallelism, from the device list rather than a rank count: the
-                # ranks are the cards this engine probed, so a one-card machine gets
-                # world=1 and the filters below are no-ops. The legacy tp.rank path is
-                # still honoured when a distributed group is actually initialised.
-                _epr = self._expert_route()
-                if _epr is not None:
-                    ffn.ep_world = _epr.world
-                    # Which rank this block is. Hardcoding 0 made every card serve rank
-                    # 0's contiguous block and no card serve the rest: with world=2 the
-                    # first 192 experts were computed twice and the last 192 never, and
-                    # the answer looked plausible because a MoE layer with half its
-                    # experts still produces well-scaled activations.
-                    #
-                    # The rank follows the device the block lives on. A block's device is
-                    # known after placement, so resolve it now and fall back to 0 only when
-                    # the device is not one of the route's (CPU-resident layer, or a
-                    # single-card machine where world==1 and the value never matters).
-                    _dev = getattr(b, "_device", None)
-                    _rank = 0
-                    if _dev is not None:
-                        _ds = str(_dev)
-                        if _ds in _epr.devices:
-                            _rank = _epr.devices.index(_ds)
-                    ffn.ep_rank = _rank
-                    ffn._ep_route = _epr
-                # DEFAULT OFF: the background fetch races the main-thread reads and made
-                # the same MoE layer produce different values for different sequence
-                # lengths (T=8 vs T=11 differed 4% on identical inputs), which showed up
-                # as garbage tokens in the answer. Opt in with TI_ASYNC_FETCH=1.
-                # tier.official_gemv: True forces the fused four-launch decode path,
-                # False forces per-expert, None (the default) keeps the shape-based rule
-                # that the field documented but never controlled.
-                ffn._official_gemv = getattr(self.tier, "official_gemv", None)
-                ffn._async_fetch = (bool(getattr(self.tier, "async_expert_fetch", False))
-                                    and __import__("os").environ.get("TI_ASYNC_FETCH") == "1")
-                ffn._batched_scatter = bool(getattr(self.tier, "batched_scatter", False))
-                if self.tp is not None and self.tp.world > 1:
-                    ffn.ep_world = self.tp.world
-                    ffn.ep_rank = self.tp.rank
-            if layer_id < self.gpu_layers and self.device != "cpu":
+            # ONE construction path for every model. The adapter builds the layer from the
+            # engine's options, binds it to the expert supply, and the engine only decides
+            # where it lives. No model name appears here, and adding a model must not add
+            # one.
+            from .protocol import check_layer
+
+            resident = layer_id < self.gpu_layers and self.device != "cpu"
+            options = {
+                "expert_store": self.expert_store,
+                "quant": self.tier.keep_weights_quantized,
+                "hashes": self.hashes,
+                "cache_wo_a": resident,
+                "cache_shared_bf16": resident,
+                "expert_topk": self.tier.expert_topk,
+                "kv_quant": self._kv_quant,
+                "rt": self._rt_for(layer_id),
+                "tp": getattr(self, "tp", None),
+                "plan_fn": self._tensor_plan,
+                "small_ops_on_cpu": getattr(self, "small_ops_on_cpu", False),
+                "ep_route": self._expert_route(),
+                "tier": self.tier,
+                "layer_device": None,
+            }
+            b = self.adapter.build_layer(layer_id, self.cfg, options=options)
+            if layer_id == 0:
+                check_layer(b, type(self.adapter).__name__)
+            self.adapter.bind_experts(b, self.expert_store)
+            if resident:
                 b.to(self._gpu_for_layer(layer_id))
+            elif not hasattr(b, "materialize_into"):
+                # A streamed layer lives on the host between turns: the weight ring copies
+                # it to the card per pass, so its bytes must exist in host memory first. A
+                # layer that can read STRAIGHT into the ring slab (materialize_into) stays
+                # on the meta device until the ring is set up, which avoids holding a
+                # second copy of every streamed layer.
+                b.to("cpu")
             self._blocks[layer_id] = b
         return b
 
-    def _layer_device(self, b: Block) -> str:
-        return getattr(b, "_device", "cpu")
+    def _layer_device(self, b) -> str:
+        """Where a layer's weights are, as the LAYER reports it (contract: .device)."""
+        return str(getattr(b, "device", "cpu"))
 
-    def _size_qwen_cache(self) -> None:
-        if getattr(self, "_qwen_cache_sized", False):
+    def _plan_applied(self) -> None:
+        """Tell the adapter the solved layout, once.
+
+        The adapter decides what the host budget means for it (how many materialised
+        layers it keeps, for instance). The engine does not know which models care.
+        """
+        if getattr(self, "_plan_announced", False):
             return
-        self._qwen_cache_sized = True
-        model = getattr(self.adapter, "model", None)
-        if model is None or not hasattr(model, "set_ram_budget"):
-            return
-        # the model knows its per-layer size from the checkpoint
-        n = int(getattr(model, "n_layers", 0) or 0)
-        per_layer = 0.0
-        try:
-            prof = model.per_layer_bytes()
-            per_layer = prof / (1 << 30)
-        except Exception:
-            per_layer = 0.0
-        if per_layer <= 0 or n <= 0:
-            return
-        # the host budget the plan left for caching: everything not pinned by the
-        # streaming ring and not needed for the KV/activation working set
-        budget = float(getattr(self.hw_plan, "cache_bytes", 0) or 0) / (1 << 30)
-        if budget <= 0:
-            # no plan (CPU machine): keep the default the adapter was built with
-            return
-        model.set_ram_budget(budget, per_layer)
+        self._plan_announced = True
+        if self.hw_plan is not None:
+            self.adapter.plan_applied(self.hw_plan)
 
     def ensure_layer(self, layer_id: int):
         """Return the layer, positioned for this turn.
@@ -1426,24 +1483,10 @@ class Engine:
         n = 0
         store = getattr(self, "expert_store", None)
         for _lid, b in self._blocks.items():
-            ffn = getattr(b, "ffn", None)
-            ids = getattr(ffn, "_last_ids", None) if ffn is not None else None
-            if not ids:
-                continue
-            ffn._static_active = list(ids)
-            ffn._static_decode = True
-            # 预建 Expert 对象并预占槽位：捕获期间不能有 torch.empty / 新对象分配，
-            # 否则 stream capture 直接被 invalidate。这些专家在稳态下本来就全在
-            # 槽位里，这里只是把「第一次遇到」的分配挪到捕获之前。
-            try:
-                if store is not None:
-                    recs = store.fetch(_lid, list(ids), cache=True)
-                    for _e, _rec in zip(list(ids), recs):
-                        if ffn._expert_cache.get(_e) is None:
-                            ffn._expert_cache[_e] = ffn._make_expert(_rec)
-            except Exception:
-                pass
-            n += 1
+            # The adapter owns "how to freeze this layer"; a model that cannot be captured
+            # says so and stays on the dynamic path.
+            if self.adapter.staticize_layer(b, store):
+                n += 1
         if n:
             # 静态路径里不能再有每 token 的 .item()（那是捕获禁区）
             self.enable_prefetch = False
@@ -1467,7 +1510,7 @@ class Engine:
         # 和 L20 的 1359 个走同一套代码，规模由 slots 自己决定，不需要调用方知道。
         _cand = []
         for lid, b in self._blocks.items():
-            counts = getattr(getattr(b, "ffn", None), "_route_counts", None)
+            counts = self.adapter.route_counts(b)
             if counts:
                 for _e, _c in counts.items():
                     _cand.append((_c, lid, _e))
@@ -1934,11 +1977,16 @@ class Engine:
             block = self.block(layer)
             paths = block._weight_paths()
             offsets, total = [], 0
+            _direct = hasattr(block, "materialize_into")
             for _, _, tensor in paths:
-                if tensor.device.type != "cpu":
+                if tensor.device.type != "cpu" and not (_direct
+                                                        and tensor.device.type == "meta"):
                     raise RuntimeError(f"layer {layer}: weight source is not on the host")
+            _wb = getattr(block, "weight_bytes", None)
+            _sizes = (_wb() if _wb is not None
+                      else [tensor.numel() * tensor.element_size() for _o, _n, tensor in paths])
+            for size in _sizes:
                 total = (total + alignment - 1) // alignment * alignment
-                size = tensor.numel() * tensor.element_size()
                 offsets.append((total, size))
                 total += size
             if not offsets:
@@ -1950,14 +1998,35 @@ class Engine:
                     f"host weights need {required} bytes; planner reserved {self.hw_plan.host_weight_bytes}")
             if total > self.hw_plan.weight_buffer_bytes:
                 raise RuntimeError(f"layer {layer}: weight layout exceeds planned ring capacity")
+            if __import__("os").environ.get("TI_HOSTDBG") == "1":
+                print(f"[host] layer {layer}: pool used={pool.used/2**20:.0f}MB "
+                      f"free={pool.free/2**20:.0f}MB of {pool.total/2**20:.0f}MB "
+                      f"plan host_weight={self.hw_plan.host_weight_bytes/2**20:.0f}MB "
+                      f"cache={self.hw_plan.cache_bytes/2**20:.0f}MB "
+                      f"resident={self.hw_plan.resident} streamed={len(streamed)}", flush=True)
             layouts[layer] = (offsets, total)
             sizes[layer] = total
             slab = pool.tensor(total, align=alignment)
             if slab is None:
-                raise MemoryError(f"planned host pool cannot pack layer {layer}")
-            releases = {(tensor._tiny_pool_off, tensor._tiny_pool_len)
-                        for _, _, tensor in paths if hasattr(tensor, "_tiny_pool_off")
-                        and tensor._tiny_pool_off >= 0}
+                raise MemoryError(
+                    f"planned host pool cannot pack layer {layer}: need {total} bytes, "
+                    f"pool used={pool.used} of {pool.total}, "
+                    f"packed so far={required}, planned host_weight="
+                    f"{self.hw_plan.host_weight_bytes}")
+            releases = set(getattr(block, "_pool_slices", ()) or ())
+            releases |= {(tensor._tiny_pool_off, tensor._tiny_pool_len)
+                         for _, _, tensor in paths if getattr(tensor, "_tiny_pool_off", -1) >= 0}
+            _into = getattr(block, "materialize_into", None)
+            if _into is not None:
+                # The layer reads straight into the slab: one tensor of transient host
+                # memory instead of a whole second copy of the layer.
+                try:
+                    _into(slab, offsets)
+                except Exception:
+                    pool.release(slab._tiny_pool_off, slab._tiny_pool_len)
+                    raise
+                host[layer] = slab
+                continue
             views = [slab[offset:offset + length].view(tensor.dtype).view(tensor.shape)
                      for (_, _, tensor), (offset, length) in zip(paths, offsets)]
             try:
@@ -2103,18 +2172,15 @@ class Engine:
         """
         if not experts:
             return 0
-        b = self.block(layer_id)
-        ffn = getattr(b, "ffn", None)
-        if ffn is None:
-            return 0
-        st = getattr(ffn, "_expert_store", None)
+        st = getattr(self, "expert_store", None)
         if st is None or getattr(st, "slots", None) is None:
             return 0
         if int(getattr(st.slots, "slots", 0) or 0) <= 0:
             return 0
-        try:
-            mgr = ffn._tier_manager()
-        except Exception:
+        # The engine's own tier manager, not one reached through a model's MoE module:
+        # every model with routed experts is supplied by the same manager.
+        mgr = getattr(self, "_tier_mgr", None)
+        if mgr is None:
             return 0
         try:
             # urgent=False：预取只填空槽位，绝不和当前层抢
@@ -2123,6 +2189,24 @@ class Engine:
             return 0
 
     # -- forward -----------------------------------------------------------
+    def _collapse_hidden(self, h: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+        """Final hidden state before the head, decided by the model.
+
+        Collapsing the hyper-connection streams and applying the model-level norm are
+        architecture: DeepSeek sums by the pre-mix weights then normalises, Qwen4 runs its
+        mixer and has no final norm, Qwen scales by (1+w). The engine just asks.
+        """
+        h = self.adapter.collapse_hidden(h, pre_mix)
+        return self.adapter.final_norm(h, self.out_norm, self.eps)
+
+    def _input_embeddings(self, ids: torch.Tensor) -> torch.Tensor:
+        tokens = ids.cpu() if self.embed_on_cpu else ids
+        if self._embed_tokens is not None:
+            out = self._embed_tokens(self.embed, tokens)
+        else:
+            out = self.embed[tokens]
+        return out.to(self.device) if self.embed_on_cpu else out
+
     def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
         # The released ParallelHead projects in fp32. Copying the 129k x 5120 bf16 head to
         # fp32 is 2.65GB, and doing that once per token on an 8GB card sent the allocator
@@ -2130,6 +2214,11 @@ class Engine:
         # the vocab axis keeps the arithmetic bit-identical -- a matmul is row-independent --
         # while the temporary stays at ~0.7GB.
         head = self.head
+        hook = getattr(self, "_project_head", None)
+        if hook is not None:
+            logits = hook(head, h.to(head.device))
+            if logits is not None:
+                return logits
         if head.dtype == torch.float32:
             return torch.nn.functional.linear(h.float(), head)
         if (getattr(self, "tier", None) is not None
@@ -2196,10 +2285,18 @@ class Engine:
             if not h.is_contiguous():
                 h = h.contiguous()
         else:
-            h = self.embed[ids.cpu()].to(self.device) if self.embed_on_cpu else self.embed[ids]
+            h = self._input_embeddings(ids)
             if __import__("os").environ.get("TI_GPUDBG") == "1":
                 print("[trace] embed done", flush=True)
             h = h.unsqueeze(2).repeat(1, 1, self.cfg.hc_mult, 1)
+        # start_pos == 0 means "begin a new sequence": a model that owns its cache must
+        # drop the previous one, or every later step sees accumulated state, positions
+        # drift, and the routing changes even for a repeated token. That drift is exactly
+        # what made a same-token compute loop read 12.9GB from disk.
+        if start_pos == 0 and self._model_cache is not None:
+            self._model_cache = self.adapter.make_kv(0)
+        _step_ctx = self.adapter.step_context(ids=ids, start_pos=start_pos, hidden=h,
+                                              cache=self._model_cache, layer_seq=layer_seq)
         pre_mix = torch.zeros(h.size(0), h.size(1), self.cfg.hc_mult, dtype=torch.float32, device=h.device)
         pre_mix[:, :, 0] = 1.0
         if __import__("os").environ.get("TI_GPUDBG") == "1" and torch.cuda.is_current_stream_capturing():
@@ -2327,18 +2424,12 @@ class Engine:
                 #
                 # 捕获期则必须设：图里每层的常驻 buffer（_graph_kv_buf /
                 # _graph_freqs）都挂在 _st() 里，槽位弄混就是 40 层共用一块 KV。
-                _al = getattr(b, "layer_id", None)
-                if _al is not None and torch.cuda.is_current_stream_capturing():
-                    for _mod in (getattr(b, "attn", None), getattr(b, "ffn", None)):
-                        if _mod is not None and hasattr(_mod, "_active_layer"):
-                            _mod._active_layer = int(_al)
-                        _cmp = getattr(_mod, "compressor", None)
-                        if _cmp is not None and hasattr(_cmp, "_active_layer"):
-                            _cmp._active_layer = int(_al)
-                        _ix = getattr(_mod, "indexer", None)
-                        if _ix is not None and hasattr(_ix, "_active_layer"):
-                            _ix._active_layer = int(_al)
-                h, pre_mix = b.forward(h, start_pos, pre_mix, positions=positions)
+                if torch.cuda.is_current_stream_capturing():
+                    # Graph capture needs the layer to know its own index before it runs;
+                    # what that means is the model's business.
+                    self.adapter.prepare_capture(b)
+                h, pre_mix = b.engine_step(h, start_pos, pre_mix, positions=positions,
+                                           context=_step_ctx)
                 _dh = getattr(self, "_dump_h", None)
                 if _dh is not None:
                     _dh.append((i, h_in.clone(), h.clone()))
@@ -2404,8 +2495,11 @@ class Engine:
                 _lt1 = __import__("time").perf_counter()
                 print(f"[time] layer {i} total {(_lt1-_lt0)*1e3:.1f}ms "
                       f"streamed={streamed} use_flat={use_flat}", flush=True)
-            if b.ffn._last_ids:
-                self._last_routing[i] = b.ffn._last_ids
+            # The LAYER reports its routing; the engine no longer knows whether it lives in
+            # a MoE module or in a separate runner.
+            _ids = b.last_routing()
+            if _ids:
+                self._last_routing[i] = list(_ids)
         # **统计相邻两步的路由重合度 —— 这是「槽位值不值那几 GB」的唯一依据。**
         #
         # 规划器解布局时还没跑过前向，所以拿不到它（按 0 处理，等于认为槽位
@@ -2451,8 +2545,7 @@ class Engine:
         if self.profile:
             torch.cuda.synchronize()
             self._timings = [(i, a.elapsed_time(b)) for i, a, b in events]
-        h = (pre_mix.unsqueeze(-1) * h.float()).sum(dim=2).to(h.dtype)
-        h = rms_norm(h, self.out_norm, self.eps)
+        h = self._collapse_hidden(h, pre_mix)
         # **head_on_cpu 时不要在这里 .cpu()：那是 D2H，CUDA graph 捕获期禁止。**
         #
         # torch 会抛 Cannot copy between CPU and CUDA tensors during CUDA
@@ -2507,7 +2600,7 @@ class Engine:
         acts = []
         for off in range(0, T, step):
             chunk_ids = ids[:, off:off + step]
-            h = self.embed[chunk_ids.cpu()].to(self.device) if self.embed_on_cpu else self.embed[chunk_ids]
+            h = self._input_embeddings(chunk_ids)
             h = h.unsqueeze(2).repeat(1, 1, self.cfg.hc_mult, 1)
             pre_mix = torch.zeros(h.size(0), h.size(1), self.cfg.hc_mult, dtype=torch.float32, device=h.device)
             pre_mix[:, :, 0] = 1.0
@@ -2548,8 +2641,7 @@ class Engine:
         h = h_cpu.to(self.device, non_blocking=False)
         pre_mix = pre_cpu.to(self.device, non_blocking=False)
         self._last_hidden = h
-        h = (pre_mix.unsqueeze(-1) * h.float()).sum(dim=2).to(h.dtype)
-        h = rms_norm(h, self.out_norm, self.eps)
+        h = self._collapse_hidden(h, pre_mix)
         # **head_on_cpu 时不要在这里 .cpu()：那是 D2H，CUDA graph 捕获期禁止。**
         #
         # torch 会抛 Cannot copy between CPU and CUDA tensors during CUDA
@@ -2566,6 +2658,8 @@ class Engine:
 
     # -- VRAM pressure + CUDA graph + prefix checkpoints ---------------------
     def _graph_capture_shape(self, ids: torch.Tensor, start_pos: int) -> bool:
+        if not getattr(self.adapter, "supports_cuda_graph", True):
+            return False  # Expert and PLE requests currently depend on host-visible routing.
         # 不用 CUDA graph。tier 里虽然还留着一个 cuda_graph 标志，但引擎这边
         # graph 由 tier.cuda_graph 控制；引擎这边不再无条件关死。
         # unavailable"），而它每次尝试都会 snapshot 整个 KV、跑一次完整 forward、
@@ -3027,8 +3121,7 @@ class Engine:
                 _hidden_dev = None
                 try:
                     with torch.inference_mode():
-                        _h0 = (self.embed[in_buf.cpu()].to(self.device)
-                               if self.embed_on_cpu else self.embed[in_buf])
+                        _h0 = self._input_embeddings(in_buf)
                         _hidden_dev = _h0.unsqueeze(2).repeat(
                             1, 1, self.cfg.hc_mult, 1).contiguous()
                     torch.cuda.synchronize()
@@ -3153,7 +3246,6 @@ class Engine:
         self.restore(torch.load(str(path), map_location=self.device, weights_only=False))
 
     def resample_from_hidden(self, hidden=None, temperature: float = 0.0):
-        from .nn import rms_norm as _rms
         from .nn import sample_logits as _sample
 
         if not getattr(self.tier, "resume_sampling", False):
@@ -3163,18 +3255,10 @@ class Engine:
         if h is None:
             raise RuntimeError("no hidden state to sample from")
         if h.dim() == 4:
-            pm = getattr(self, "_last_pre_mix", None)
-            if pm is not None and pm.shape[:2] == h.shape[:2]:
-                y = (pm.unsqueeze(-1) * h.float()).sum(dim=2)
-            else:
-                y = h.float().mean(dim=2)
+            y = self._collapse_hidden(h, getattr(self, "_last_pre_mix", None))
         else:
-            y = h.float()
-        y = _rms(y.to(self.out_norm.dtype), self.out_norm, self.eps)
-        if self.head_on_cpu:
-            logits = torch.nn.functional.linear(y.cpu().to(self.head.dtype), self.head).float().to(y.device)
-        else:
-            logits = torch.nn.functional.linear(y.to(self.head.dtype), self.head).float()
+            y = self.adapter.final_norm(h.float(), self.out_norm, self.eps)
+        logits = self._head_logits(y.to(self.head.device)).float()
         return int(_sample(logits[0, -1], temperature))
 
     def forward(self, ids: torch.Tensor, start_pos: int = 0, chunk: int | None = None,
@@ -3308,6 +3392,8 @@ class Engine:
         # forward 之间读盘，不和 decode 抢带宽。用 finally 保证异常路径也放行。
         _mgr = getattr(getattr(self, "expert_store", None), "_tier_mgr", None)
         try:
+            if _mgr is not None:
+                _mgr.layer_begin()
             if T <= step:
                 return self._forward_chunk(ids, start_pos, positions=positions)
             logits = None

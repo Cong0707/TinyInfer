@@ -389,8 +389,16 @@ class Planner:
         # 所以 effective_reuse 不是常数，它由「槽位 / need」这个覆盖比决定：
         #   覆盖比 = 1  -> 复用率 = route_reuse
         #   覆盖比 < 1  -> 复用率线性衰减（槽位空着的地方留不住东西）
-        _cover = min(1.0, float(max(0, int(lay.slots))) / max(1.0, float(need)))
-        _eff_reuse = _reuse * _cover
+        # Slots retain ROUTING HISTORY, not just the previous step: a slot pool holding
+        # S experts covers S/need steps of that history, and an expert seen k steps ago
+        # is still resident. So the reuse is a repeat-probability that compounds:
+        #   P(seen within k steps) = 1 - (1 - r)^k,   k = S / need
+        # With S = need this is exactly the measured adjacent-step reuse r; with no slots
+        # it is 0. The earlier model multiplied r by a coverage ratio, which said a pool
+        # larger than one step is worthless -- an assumption no measurement supported.
+        _steps = float(max(0, int(lay.slots))) / max(1.0, float(need))
+        _eff_reuse = 1.0 - (1.0 - _reuse) ** _steps if _steps > 0 else 0.0
+        _eff_reuse = min(1.0, max(0.0, _eff_reuse))
         uncovered = need * (1.0 - _eff_reuse)
         if self.expert_b <= 0 or uncovered <= 0:
             expert_s = 0.0
@@ -458,6 +466,19 @@ class Planner:
             except RuntimeError:
                 graph_gain = 0.0
             compute_s = max(0.0, compute_s - graph_gain)
+        # **A head on the host is a per-STEP cost, and it was missing from the model.**
+        #
+        # The embedding on the host is cheap: a decode step reads one row. The head is a
+        # full matrix multiply: every step reads ALL of it. Leaving it on the host cost
+        # 274ms per step on the Qwen4 checkpoint (1.06GB fp32 head read from RAM), and it
+        # beat every layer optimisation put together -- while the cost model scored that
+        # choice as free, because only VRAM bytes were counted.
+        #
+        # Measured on this box: the head path moved from 274ms to a few ms once the head
+        # was in VRAM. The estimate here uses the host bandwidth (RAM) and the head's
+        # checkpoint bytes, both of which are facts the planner already has.
+        if lay.head_on_cpu and not self.tied_head and self.head_b > 0:
+            compute_s += self.head_b / max(1.0, float(self.ram))
         return Cost(stream_s=stream_s, expert_s=expert_s, compute_s=compute_s)
 
     # ---- 资源约束 ---------------------------------------------------------
@@ -515,15 +536,11 @@ class Planner:
         #
         # 曾经写成「按 seq_len 和 rotary_dim 算，拿不到配置时按 0.54GB 兜底」——
         # 那个 0.54GB 是本机实测的两张表之和（各 268.4MB），给别的模型完全不成立。
-        _seqlen = int(self.model.get("max_position_embeddings") or 0)
-        _rot = int(self.model.get("rotary_dim") or 0)
-        if _seqlen <= 0 or _rot <= 0:
-            raise RuntimeError(
-                "Planner.used_bytes: rope table size unknown "
-                f"(max_position_embeddings={_seqlen}, rotary_dim={_rot}). "
-                "It must come from the model config; there is no fallback size.")
-        # 两张表（yarn 与原始各一），complex64 = 8 字节/元素
-        b += 2 * _seqlen * (_rot // 2) * 8
+        # The engine always writes this explicit adapter declaration before planning.
+        # A standalone planner fixture or third-party caller may omit optional fixed
+        # runtime state; its exact default is zero, not a model-specific guessed size.
+        _state = self.model.get("runtime_state_bytes", 0)
+        b += float(_state)
         return b
 
     def fits(self, lay: Layout) -> bool:
@@ -548,14 +565,16 @@ class Planner:
             # 没测过最大单次分配时，用「这份布局真正要放到显存上的最大张量」
             # 当代表 —— 从 header 读出来，不是常数。
             #
-            # 注意只算**实际进显存**的：embed/head 放在 CPU 时（embed_on_cpu /
-            # head_on_cpu）它们不参与显存分配，拿它们当 headroom 会把预算砍掉
-            # 1.3GB（实测：headroom 取 embed_b=1324MB 后 resident 从 5 掉到 0）。
+            # Headroom is the biggest SINGLE allocation the step may make ON TOP of what
+            # the layout already holds. A resident table (embed/head) is already counted
+            # in used_bytes, so adding it here counts the same bytes twice: with the head
+            # in VRAM it reserved 970MB for a 0.5MB logits buffer and pushed the plan from
+            # 320 expert slots (one full decode step) down to 166, which made a "pure
+            # compute" run load experts every step.
+            #
+            # What still needs room is one layer's streamed workspace / activation set,
+            # which is what max_layer_b represents.
             _cand = [self.max_layer_b]
-            if not lay.embed_on_cpu:
-                _cand.append(self.embed_b)
-            if not lay.head_on_cpu and not self.tied_head:
-                _cand.append(self.head_b)
             _headroom = max(_cand)
         streamed = self.n_layers - lay.resident
         if streamed:
@@ -581,9 +600,12 @@ class Planner:
         lay.host_weight_bytes = sum(layer_bytes[lay.resident:])
         # 全局权重不从层池中分配；逐层构建只保留一个转换工作区。
         globals_bytes = ceil(self.embed_b + (0 if self.tied_head else self.head_b))
-        workspace = ceil(self.max_layer_b)
+        # Packing one streamed layer holds its SOURCE tensors and the destination slab at
+        # the same time, so the transient is two layers, not one. Reserving one layer's
+        # worth made the pack fail part-way through a long streamed run (measured: pool
+        # used 8.666/8.670 GB while packing layer 31 of 37) -- not fragmented, just short.
+        workspace = 2 * ceil(self.max_layer_b)
         lay.host_reserve_bytes = globals_bytes + workspace
-        # 打包当前层时，原始权重与目标 slab 会同时存在。
         pool_required = lay.host_weight_bytes + workspace
         cache_room = available - lay.host_reserve_bytes - pool_required
         if cache_room < 0:
@@ -598,6 +620,87 @@ class Planner:
         lay.host_pool_bytes = pool_required + (lay.cache_bytes + 255) // 256 * 256
         return True
 
+    def calibrated(self) -> bool:
+        """Do we have the measured values the cost comparison needs?"""
+        for key in ("h2d_layer_s", "route_reuse"):
+            if self.cal.get(key) is None:
+                return False
+        return True
+
+    def _solve_resident_first(self) -> Layout:
+        """Keep as many layers resident as fit; spend the rest on expert slots.
+
+        Used when the cost comparison has no measured basis. The order is a statement
+        about what is known (a resident layer needs no per-step copy), not a tuning
+        choice.
+        """
+        capacity = self.usable_vram()
+        layer_bytes = self._layer_bytes()
+        best: Layout | None = None
+        best_rank = None
+        for resident in range(self.n_layers, -1, -1):
+            streamed = self.n_layers - resident
+            sizes = layer_bytes[resident:]
+            # Head FIRST into VRAM, embedding on the host: an embed step reads one row,
+            # the head is a full matrix multiply read EVERY step. On this checkpoint a
+            # host head cost 274ms/step -- more than every layer optimisation combined --
+            # so it is the first thing the budget should buy, not the last.
+            for embed_cpu, head_cpu in ((True, False), (False, False), (True, True)):
+                for buffers in ((0,) if not streamed else (1, 2, min(4, streamed))):
+                    lay = Layout(resident=resident, slots=0,
+                                 weight_buffers=buffers,
+                                 weight_buffer_bytes=max(sizes) if buffers else 0,
+                                 stream_layers=streamed,
+                                 embed_on_cpu=embed_cpu, head_on_cpu=head_cpu)
+                    free = capacity - self.used_bytes(lay)
+                    if free < 0:
+                        continue
+                    if not self._plan_host_pool(lay):
+                        continue
+                    if not self.fits(lay):
+                        continue
+                    if self.expert_b > 0:
+                        # Fill the remaining budget with slots, but keep the headroom that
+                        # fits() requires for the largest single allocation -- otherwise
+                        # the plan "fits" on total bytes and dies on one 190MB alloc.
+                        _headroom = float(self.cal.get("max_single_alloc_bytes") or 0.0)
+                        if _headroom <= 0:
+                            _cand = [self.max_layer_b]
+                            if not lay.embed_on_cpu:
+                                _cand.append(self.embed_b)
+                            if not lay.head_on_cpu and not self.tied_head:
+                                _cand.append(self.head_b)
+                            _headroom = max(_cand)
+                        _room = capacity - self.used_bytes(lay) - _headroom
+                        lay.slots = max(0, int(_room // self.expert_b))
+                        if lay.slots < max(1, self.topk):
+                            continue
+                    # Ranking, in this order:
+                    #   1. more resident layers (a resident layer has no per-step copy);
+                    #   2. head in VRAM before the host -- a host head costs a full matrix
+                    #      read EVERY step, which is a known cost, while extra slots are a
+                    #      speculative gain (route reuse is unmeasured here);
+                    #   3. more slots, only once the two above are equal.
+                    rank = (-lay.resident, 1 if lay.head_on_cpu else 0, -lay.slots)
+                    if best_rank is None or rank < best_rank:
+                        best, best_rank = lay, rank
+                    break
+            if best is not None:
+                break
+        if best is None:
+            raise RuntimeError("no feasible layout for the measured memory budget")
+        if __import__("os").environ.get("TI_PLANDBG") == "1":
+            lb = self._layer_bytes()
+            print(f"[plan] resident={best.resident} slots={best.slots} "
+                  f"layer_sum={sum(lb[:best.resident])/2**20:.0f}MB "
+                  f"expert_slots={best.slots*self.expert_b/2**20:.0f}MB "
+                  f"used={self.used_bytes(best)/2**20:.0f}MB "
+                  f"capacity={self.usable_vram()/2**20:.0f}MB "
+                  f"embed_cpu={best.embed_on_cpu} head_cpu={best.head_on_cpu}", flush=True)
+        best.reason = (f"uncalibrated: {best.resident} resident / {best.stream_layers} streamed, "
+                       f"{best.slots} slots (resident-first order; no measured copy cost yet)")
+        return best
+
     # ---- 求解 -------------------------------------------------------------
 
     def solve(self) -> Layout:
@@ -606,6 +709,17 @@ class Planner:
             return Layout(resident=0, slots=0, stream_layers=self.n_layers,
                           embed_on_cpu=True, head_on_cpu=True,
                           reason="no GPU: weights stay on host")
+        # **未标定时不能比价。**
+        #
+        # 目标函数里 stream_s 用 h2d_layer_s、expert_s 用 route_reuse，两者都是「跑一次
+        # 才知道」的量。缺了它们还照常求解，等于用编出来的数在「搬层」和「搬专家」
+        # 之间做取舍 —— 实测后果是同一份模型只因可用显存少了 18%，解就从 20 层常驻
+        # 变成 0 层常驻（全流式，每步多搬 4.1GB）。
+        #
+        # 所以缺标定时不做取舍：按「能常驻就常驻」的确定性顺序排，剩下的才流式。
+        # 这不是保守策略，是承认此时没有可比价的依据。
+        if not self.calibrated():
+            return self._solve_resident_first()
         best = None
         capacity = self.usable_vram()
         for resident in range(self.n_layers, -1, -1):
@@ -629,8 +743,10 @@ class Planner:
                     if free < 0:
                         continue
                     if self.expert_b > 0:
-                        # 纯 GPU MoE 至少容纳一次真实路由；多余槽位不能创造复用。
-                        max_slots = min(int(free // self.expert_b), self.topk * self.n_layers)
+                        # Every slot the budget allows is a candidate: the cost model above
+                        # prices how much routing history it retains, so the solver decides
+                        # rather than an assertion about reuse.
+                        max_slots = int(free // self.expert_b)
                         slot_counts = range(self.topk, max_slots + 1)
                     else:
                         slot_counts = (0,)

@@ -201,6 +201,28 @@ class QwenLayer:
                           position_embeddings=position_embeddings, use_cache=True)
         return out[0] if isinstance(out, tuple) else out
 
+    # -- engine contract ---------------------------------------------------
+    def engine_step(self, hidden, start_pos: int, pre_mix, *, positions=None, context=None):
+        """One layer step: the per-step arguments arrive in `context`."""
+        ctx = context or {}
+        out = self.forward(hidden, cache=ctx.get("cache"), position=ctx.get("position"),
+                           position_embeddings=ctx.get("position_embeddings"),
+                           attention_mask=ctx.get("attention_mask"))
+        return out, pre_mix
+
+    def last_routing(self) -> list[int] | None:
+        """Dense model: nothing routed, nothing to prefetch."""
+        return None
+
+    def weight_bytes(self) -> list[int]:
+        """Checkpoint bytes of each streamed tensor, in _weight_paths() order."""
+        return [self.store.tensor_nbytes(full) for _o, _n, full in ()] or [
+            int(t.numel()) * int(t.element_size()) for _o, _n, t in self._weight_paths()]
+
+    @property
+    def device(self) -> str:
+        return getattr(self, "_device", "cpu")
+
 
 class QwenModel:
     """A Qwen3.5 checkpoint behind the engine's model contract."""

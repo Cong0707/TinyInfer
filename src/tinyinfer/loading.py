@@ -844,6 +844,8 @@ class ShardIndex:
         self._headers: dict[str, dict[str, Any]] = {}
         self._data_start: dict[str, int] = {}
         self._blob_cache: dict[tuple[int, int], ExpertBlob] = {}
+        self._packed_expert_specs: list[dict] = []
+        self._packed_expert_blobs: dict[tuple[int, int], ExpertBlob] = {}
         self._lock = threading.Lock()
 
     def shard_path(self, shard: str) -> Path:
@@ -893,7 +895,77 @@ class ShardIndex:
         prefix = f"layers.{layer}.ffn.experts.{expert}."
         return tuple(prefix + f"{w}.{kind}" for w in ("w1", "w2", "w3") for kind in ("weight", "scale"))
 
+    # ---- packed-expert layouts (one tensor holds every expert) --------------
+    #
+    # The DeepSeek checkpoint stores one tensor set PER expert, so a blob is a group of
+    # whole tensors. Qwen4 packs all 256 experts into two tensors and indexes the first
+    # axis, so a blob is a byte RANGE inside two tensors. Both are "the bytes one expert
+    # needs", and everything downstream (the RAM cache, the VRAM slot pool, the readers)
+    # only ever asks for a blob -- so the difference belongs here, not in the caches.
+    def configure_packed_experts(self, specs: list[dict]) -> None:
+        """Declare that experts live inside packed tensors.
+
+        specs: [{"name": template with "{layer}", "axis": 0, "count": n,
+                 "short": "gate_up"} ...] -- each tensor's first axis indexes the expert.
+        """
+        self._packed_expert_specs = [dict(s) for s in specs]
+        self._packed_expert_blobs.clear()
+
+    def packed_expert_bytes(self, layer: int = 0, expert: int = 0) -> int:
+        """Total bytes one expert occupies across the packed tensors."""
+        total = 0
+        for spec in getattr(self, "_packed_expert_specs", ()):
+            name = spec["name"].format(layer=layer)
+            header = self._header(self.weight_map[name])
+            entry = header[name]
+            nbytes = entry["data_offsets"][1] - entry["data_offsets"][0]
+            total += nbytes // int(spec["count"])
+        return total
+
+    def packed_expert_blob(self, layer: int, expert: int) -> ExpertBlob:
+        """One expert's slice of every packed tensor, as a normal ExpertBlob."""
+        key = (layer, expert)
+        cached = self._packed_expert_blobs.get(key)
+        if cached is not None:
+            return cached
+        specs = getattr(self, "_packed_expert_specs", None)
+        if not specs:
+            raise RuntimeError("packed expert layout has not been configured on this index")
+        segments: list[ReadSegment] = []
+        tensors: dict[str, TensorSlot] = {}
+        dest = 0
+        for spec in specs:
+            name = spec["name"].format(layer=layer)
+            count = int(spec["count"])
+            if not 0 <= expert < count:
+                raise ValueError(f"expert {expert} outside the packed axis of {name} ({count})")
+            shard = self.weight_map[name]
+            header = self._header(shard)
+            entry = header[name]
+            start = entry["data_offsets"][0]
+            nbytes = entry["data_offsets"][1] - start
+            if nbytes % count:
+                raise ValueError(f"packed tensor {name} is not divisible by {count} experts")
+            per = nbytes // count
+            shape = tuple(entry["shape"])
+            if shape[0] != count:
+                raise ValueError(f"packed tensor {name} axis 0 is {shape[0]}, declared {count}")
+            file_offset = self._data_start[shard] + start + expert * per
+            segments.append(ReadSegment(shard=shard, file_offset=file_offset,
+                                        nbytes=per, dest_offset=dest))
+            tensors[str(spec["short"])] = TensorSlot(
+                name=str(spec["short"]), dest_offset=dest, nbytes=per,
+                shape=shape[1:], dtype=str(entry["dtype"]))
+            dest += per
+        blob = ExpertBlob(layer=layer, expert=expert, total_bytes=dest,
+                          segments=tuple(segments), tensors=tensors)
+        self._packed_expert_blobs[key] = blob
+        return blob
+
     def expert_blob(self, layer: int, expert: int, *, merge_gap: int = 0) -> ExpertBlob:
+        """The bytes ONE expert needs, whichever layout the checkpoint uses."""
+        if getattr(self, "_packed_expert_specs", None):
+            return self.packed_expert_blob(layer, expert)
         key = (layer, expert)
         cached = self._blob_cache.get(key)
         if cached is not None:
@@ -916,7 +988,6 @@ class ShardIndex:
             segments.append(ReadSegment(shard=group[0].shard, file_offset=start,
                                         nbytes=end - start, dest_offset=dest))
             for r in group:
-                # short name ("w1.weight") is what moe.py asks for
                 short = r.name[len(prefix):] if r.name.startswith(prefix) else r.name
                 tensors[short] = TensorSlot(
                     name=short,
@@ -935,9 +1006,6 @@ class ShardIndex:
         return self.expert_blob(layer, expert).total_bytes
 
     def layer_of_shard(self, shard: str) -> int | None:
-        for name in self.weight_map:
-            if ".ffn.experts.0.w1.weight" in name and self.weight_map[name] == shard:
-                return int(name.split(".")[1])
         return None
 
 
@@ -1277,11 +1345,10 @@ class LRUPolicy(_Policy):
         self.order.pop(key, None)
 
     def evict_one(self, is_pinned):
-        for key in list(self.order):
-            if not is_pinned(key):
-                del self.order[key]
-                return key
-        return None
+        victim = next((key for key in self.order if not is_pinned(key)), None)
+        if victim is not None:
+            del self.order[victim]
+        return victim
 
     def __len__(self):
         return len(self.order)
@@ -1626,7 +1693,7 @@ class ExpertCache:
         self.index = index
         self._pool = pool
         self.reader = reader
-        self.blob_bytes = index.expert_blob_bytes()
+        self.blob_bytes = getattr(index, "expert_slot_bytes", index.expert_blob_bytes)()
         self.capacity_entries = max(1, int(capacity_bytes) // max(1, self.blob_bytes))
         self.policy = make_policy(policy, self.capacity_entries)
         self.max_pinned = (self.capacity_entries if max_pinned_bytes is None
@@ -1696,7 +1763,7 @@ class ExpertCache:
         if data is not None:
             try:
                 if getattr(data, "is_pinned", None) and data.is_pinned():
-                    self._pinned_bytes = max(0, self._pinned_bytes - self.blob_bytes)
+                    self._pinned_bytes = max(0, self._pinned_bytes - data.numel() * data.element_size())
                     if len(self._pin_free) < max(8, self.capacity_entries // 4):
                         self._pin_free.append(data)
             except Exception:
@@ -1737,7 +1804,7 @@ class ExpertCache:
         self._entries[key] = data
         try:
             if getattr(data, "is_pinned", None) and data.is_pinned():
-                self._pinned_bytes += self.blob_bytes
+                self._pinned_bytes += data.numel() * data.element_size()
         except Exception:
             pass
         self.policy.on_insert(key)
@@ -1867,16 +1934,13 @@ class ExpertCache:
             pass
 
     def _take_pinned(self, nbytes: int):
-        """A recycled pinned buffer of at least nbytes, or None."""
+        """Reuse a pinned buffer with the same payload length, if available."""
         if not self._pin_pool_size:
             self._fill_pin_pool()
-        while self._pin_free:
-            buf = self._pin_free.pop()
-            try:
-                if int(buf.numel()) >= int(nbytes):
-                    return buf[:nbytes]
-            except Exception:
-                continue
+        for index in range(len(self._pin_free) - 1, -1, -1):
+            buf = self._pin_free[index]
+            if buf.numel() == nbytes:
+                return self._pin_free.pop(index)
         return None
 
     _prefill_pool = None
@@ -2133,7 +2197,9 @@ class VramSlotCache:
     _NAMES = {0: "free", 1: "reserved", 2: "copying", 3: "staged", 4: "in_use"}
 
     def __init__(self, slots: int, blob_bytes: int, device: str = "cuda",
-                 dtype: Any = None, pin_staging: bool = True, slot_arena: bool = False):
+                 dtype: Any = None, pin_staging: bool = True, slot_arena: bool = False,
+                 payload_bytes: Callable[[int, int], int] | None = None):
+        self._payload_bytes = payload_bytes
         self.slot_arena = bool(slot_arena)
         self.slots = max(0, int(slots))
         self.blob_bytes = int(blob_bytes)
@@ -2249,6 +2315,10 @@ class VramSlotCache:
         self._free = list(range(self.slots))
         self._last_used = [0.0] * self.slots
 
+    def ensure_allocated(self) -> None:
+        """Allocate the planned arena if it is not there yet (idempotent)."""
+        self._ensure()
+
     def synchronize(self) -> None:
         """在显式销毁或迁移前完成所有 DMA 和消费者，不替换存储。"""
         for event in self._copy_events:
@@ -2259,6 +2329,11 @@ class VramSlotCache:
                 event.synchronize()
         self._dma_sources.clear()
 
+    def _validate_payload(self, nbytes: int, layer: int, expert: int) -> None:
+        expected = self._payload_bytes(layer, expert) if self._payload_bytes else self.blob_bytes
+        if nbytes != expected or not 0 < expected <= self.blob_bytes:
+            raise ValueError(f"layer {layer} expert {expert}: {nbytes} bytes, planned slot size {expected}")
+
     def _copy_blocking(self, idx: int, data: Any, event: Any = None):
         """读者结束 -> 覆写 DMA -> 就绪事件；失败不切换复制实现。"""
         import torch
@@ -2268,11 +2343,10 @@ class VramSlotCache:
         buf = self._buffers[idx]
         if cpu.device.type != "cpu" or not cpu.is_contiguous():
             raise ValueError("expert source must be contiguous host storage")
-        nbytes = buf.numel() * buf.element_size()
-        if cpu.numel() * cpu.element_size() < nbytes:
-            raise ValueError("expert source is smaller than its planned slot")
+        nbytes = cpu.numel() * cpu.element_size()
+        self._validate_payload(nbytes, *self._key[idx])
         if buf.device.type != "cuda":
-            buf.view(torch.uint8).reshape(-1).copy_(cpu.view(torch.uint8).reshape(-1)[:nbytes])
+            buf.view(torch.uint8).reshape(-1)[:nbytes].copy_(cpu.view(torch.uint8).reshape(-1))
             return None
         stream = self.slot_stream(idx)
         if stream is None:
@@ -2330,9 +2404,8 @@ class VramSlotCache:
                 data = data_map.get(expert)
                 if data is None:
                     continue
-                source = memoryview(data).cast("B")
-                if source.nbytes != self.blob_bytes:
-                    raise ValueError("expert source does not match the planned slot size")
+                source = memoryview(data.numpy() if hasattr(data, "numpy") else data).cast("B")
+                self._validate_payload(source.nbytes, layer, expert)
                 sources[expert] = source
             with self._lock:
                 if urgent:
@@ -2366,12 +2439,17 @@ class VramSlotCache:
         requested = {self._by_key[(layer, expert)] for expert in wanted
                      if (layer, expert) in self._by_key}
         missing = len(wanted) - len(requested)
-        available = sum(self._state[index] == self.FREE or (
-            self._state[index] == self.STAGED and not self._refs[index]
-            and index not in self._urgent and index not in requested
-            and self._key[index] not in self._pinned) for index in range(self.slots))
-        if missing > available:
-            raise RuntimeError(f"layer {layer}: complete expert request exceeds available slots")
+        remaining = missing - len(self._free)
+        if remaining > 0:
+            for index in self._lru:
+                if (self._state[index] == self.STAGED and not self._refs[index]
+                        and index not in self._urgent and index not in requested
+                        and self._key[index] not in self._pinned):
+                    remaining -= 1
+                    if remaining == 0:
+                        break
+            if remaining:
+                raise RuntimeError(f"layer {layer}: complete expert request exceeds available slots")
         self._urgent.update(requested)
 
     def clear_urgent(self) -> None:
@@ -3194,8 +3272,9 @@ class ExpertStore:
                                max_pinned_bytes=max_pinned_bytes,
                                pin_budget_bytes=max_pinned_bytes,
                                pool=pool)
-        self.slots = (VramSlotCache(vram_slots, self.index.expert_blob_bytes(), device=device,
-                                    slot_arena=slot_arena) if vram_slots else None)
+        self.slots = (VramSlotCache(vram_slots, getattr(self.index, "expert_slot_bytes", self.index.expert_blob_bytes)(), device=device,
+                                    slot_arena=slot_arena, payload_bytes=self.index.expert_blob_bytes)
+                      if vram_slots else None)
         self.device = device
         self._open: dict[tuple[int, int], int] = defaultdict(int)
         self._stream_reads = 0
@@ -3221,15 +3300,28 @@ class ExpertStore:
         return 0
 
     @classmethod
-    def from_store(cls, store: Any, **kwargs) -> "ExpertStore":
-        """Build from a tinyinfer.weights.ShardStore (duck-typed)."""
+    def from_store(cls, store: Any, *, expert_specs=None, **kwargs) -> "ExpertStore":
+        """Build from a tinyinfer.weights.ShardStore (duck-typed).
+
+        expert_specs describes a packed-expert checkpoint (Qwen4 packs every expert into one
+        tensor per projection). It has to be applied to the index BEFORE the slot pool is
+        created, because a slot is sized from one expert's real byte count.
+        """
         model_dir = getattr(store, "model_dir", None)
         if model_dir is None:
             raise TypeError("store must expose model_dir (tinyinfer.weights.ShardStore does)")
-        index = ShardIndex(model_dir)
-        weight_map = getattr(store, "weight_map", None)
-        if weight_map:
-            index.weight_map = weight_map
+        # A store may provide its own format index (for example GGUFStore). Reuse it
+        # when it implements the same byte-region and expert-blob contract; the engine
+        # keeps using the same cache, reader, and VRAM slot manager.
+        index = getattr(store, "index", None)
+        if index is None or not all(callable(getattr(index, name, None)) for name in
+                                    ("region", "expert_blob", "expert_blob_bytes", "shard_path")):
+            index = ShardIndex(model_dir)
+            weight_map = getattr(store, "weight_map", None)
+            if weight_map:
+                index.weight_map = weight_map
+        if expert_specs:
+            index.configure_packed_experts(expert_specs)
         return cls(model_dir, index=index, **kwargs)
 
     def _materialize(self, layer: int, expert: int, *, cache: bool = True,
@@ -4019,7 +4111,7 @@ class Prefetcher:
         self.store = store
         self.predictor = predictor
         self.cfg = cfg or PrefetchConfig()
-        self.blob_bytes = store.index.expert_blob_bytes()
+        self.blob_bytes = getattr(store.index, "expert_slot_bytes", store.index.expert_blob_bytes)()
         self._pending: dict[tuple[str, int], tuple[tuple[int, ...], int]] = {}
         self._futures: list[Future] = []
         self._lock = threading.RLock()

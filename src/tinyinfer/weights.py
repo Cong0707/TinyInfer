@@ -147,7 +147,10 @@ class ShardStore:
         slot = pool.alloc(nbytes) if pool is not None else None
         if pool is not None:
             if slot is None:
-                raise MemoryError(f"planned host pool cannot load {name}: {nbytes} bytes")
+                raise MemoryError(
+                    f"planned host pool cannot load {name}: {nbytes} bytes "
+                    f"(pool used={getattr(pool, 'used', '?')} of "
+                    f"{getattr(pool, 'total', getattr(pool, 'capacity', '?'))})")
             import ctypes
             offset = ctypes.addressof(ctypes.c_char.from_buffer(slot)) - pool._base
             try:
@@ -190,11 +193,58 @@ class ShardStore:
                 out[n] = fut.result()
         return out
 
+    def tensor_nbytes(self, name: str) -> int:
+        """Bytes this tensor occupies in the checkpoint (from the shard header).
+
+        The layer's own meta tensors may be at a different dtype than the checkpoint
+        (fp32 placeholder vs bf16 payload), so anything that plans or packs bytes must ask
+        here, not multiply a meta tensor's numel by its element size.
+        """
+        shard = self.shard_of(name)
+        header, _data_start = self._header(shard)
+        entry = header[name]
+        return int(entry["data_offsets"][1] - entry["data_offsets"][0])
+
     def get_slice_info(self, name: str) -> tuple[tuple[int, ...], str]:
         shard = self.shard_of(name)
         header, _ = self._header(shard)
         entry = header[name]
         return tuple(entry["shape"]), str(entry["dtype"])
+
+    def read_bytes(self, name: str, offset: int, nbytes: int) -> bytes:
+        """Read a bounded byte range from a tensor payload."""
+        shard = self.shard_of(name)
+        header, data_start = self._header(shard)
+        entry = header[name]
+        total = int(entry["data_offsets"][1] - entry["data_offsets"][0])
+        offset, nbytes = int(offset), int(nbytes)
+        if offset < 0 or nbytes < 0 or offset + nbytes > total:
+            raise ValueError(f"invalid byte range for {name}: {offset}+{nbytes}/{total}")
+        with self.shard_path(shard).open("rb") as f:
+            f.seek(data_start + int(entry["data_offsets"][0]) + offset)
+            raw = f.read(nbytes)
+        if len(raw) != nbytes:
+            raise ValueError(f"tensor {name} is truncated while reading range")
+        return raw
+
+    def get_rows(self, name: str, row_start: int, row_count: int) -> torch.Tensor:
+        """Read a bounded group of contiguous rows along a tensor's last axis."""
+        shape, dtype_name = self.get_slice_info(name)
+        dtype = _DTYPES.get(dtype_name)
+        if dtype is None:
+            raise ValueError(f"unsupported dtype {dtype_name} for {name}")
+        if not shape:
+            raise ValueError(f"tensor {name} has no rows")
+        rows = 1
+        for size in shape[:-1]:
+            rows *= int(size)
+        row_start, row_count = int(row_start), int(row_count)
+        if row_start < 0 or row_count < 0 or row_start + row_count > rows:
+            raise ValueError(f"invalid row range for {name}: {row_start}+{row_count}/{rows}")
+        cols = int(shape[-1])
+        itemsize = torch.empty((), dtype=dtype).element_size()
+        raw = self.read_bytes(name, row_start * cols * itemsize, row_count * cols * itemsize)
+        return torch.frombuffer(bytearray(raw), dtype=dtype).view(row_count, cols)
 
     def close(self) -> None:
         self._headers.clear()

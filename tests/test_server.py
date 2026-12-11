@@ -793,7 +793,7 @@ def test_detect_adapter_kind(tmp_path):
     assert detect_adapter_kind(None) == "unknown"
 
 
-def test_gguf_adapter_reserved(tmp_path):
+def test_gguf_adapter_reports_truncated_checkpoint(tmp_path):
     gguf = tmp_path / "gguf-model"
     gguf.mkdir()
     (gguf / "model.gguf").write_bytes(b"GGUF")
@@ -803,12 +803,11 @@ def test_gguf_adapter_reserved(tmp_path):
 
     models = {entry["id"]: entry for entry in local.get("/v1/models").json()["data"]}
     assert models["gguf-model"]["adapter"] == "gguf"
-    assert models["gguf-model"]["supported"] is False
-    assert "GGUF" in models["gguf-model"]["note"]
+    assert models["gguf-model"]["supported"] is True
 
     response = local.post("/v1/completions", json={"prompt": "x", "max_tokens": 1})
-    assert response.status_code == 501
-    assert response.json()["error"]["code"] == "adapter_not_implemented"
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "model_not_loaded"
 
 
 def test_build_backend_single_and_multi(tmp_path):

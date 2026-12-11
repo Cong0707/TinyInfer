@@ -250,7 +250,7 @@ def _layer_of(name: str):
     for i, p in enumerate(parts[:-1]):
         if p.isdigit():
             prev = parts[i - 1].lower() if i > 0 else ""
-            if prev in ("layers", "block", "blocks", "h", "layer", "decoder"):
+            if prev in ("layers", "block", "blocks", "blk", "h", "layer", "decoder"):
                 return int(p)
     # 兜底：任何位置的纯数字段（Qwen 的 transformer.h.N 之类）
     for p in parts:
@@ -289,7 +289,10 @@ def _materialise_ratio(header, weight_map, marker: str) -> float:
     raise RuntimeError(
         f"model_profile: cannot determine the storage dtype of '{marker}' "
         "tensors, so the materialised size is unknown. There is no fixed ratio.")
-def model_profile(index: Any) -> dict:
+def model_profile(index: Any, *, embed_key: str = "embed.weight",
+                  head_key: str = "head.weight",
+                  expert_markers: tuple[str, ...] = (".ffn.experts.",),
+                  row_read_markers: tuple[str, ...] = ("engram",)) -> dict:
     """从 checkpoint header 读出一层的真实开销。**每一个数字都必须来自读取。**
 
     这个函数曾经在开头摆一份字典：
@@ -331,15 +334,17 @@ def model_profile(index: Any) -> dict:
         if lid is None:
             continue
         parts = name.split(".")
-        if "experts" in parts:
-            continue          # routed experts are counted per blob, not per layer
-        if "engram" in parts:
-            # engram.embed.weight/scale are the giant per-engram-layer lookup tables
-            # (91.5GB each on DeepSeek-V4.1-Flash). They are row-read from disk and
-            # never mapped into a layer buffer, so charging them to the layer made
-            # max_layer_bytes 94.7GB and the plan conclude the streaming skeleton
-            # needed 192GB on an 8GB card. Only the wkv projection is resident, and
-            # it is already counted into engram_bytes below.
+        if "experts" in parts or any(marker in name for marker in expert_markers):
+            # Routed experts are counted per blob, not per layer: a layer streams its
+            # own tensors and the experts arrive through the slot pool. A checkpoint
+            # that packs every expert into one tensor still matches here, so the packed
+            # projection never inflates layer_bytes.
+            continue
+        if any(marker in name for marker in row_read_markers):
+            # Row-read tables (engram, PLE n-gram) are giant lookups that are read per
+            # ROW and never mapped into a layer buffer. Charging them to the layer made
+            # max_layer_bytes 94.7GB on DeepSeek and 39GB on Qwen4 -- both times the plan
+            # concluded the streaming skeleton needed more than the whole card.
             continue
         # Everything else that belongs to a layer IS what the layer streams: the
         # engine asks the layer for its weight paths, so the planner must count the
@@ -414,10 +419,11 @@ def model_profile(index: Any) -> dict:
                 prof["topk"] = int(_top.get("num_experts_per_tok") or 0) or None
         except Exception:
             prof["topk"] = None
-    for key, name in (("embed_bytes", "embed.weight"), ("head_bytes", "head.weight")):
+    for key, name in (("embed_bytes", embed_key), ("head_bytes", head_key)):
         try:
-            h = header(wm[name])
-            enc = h[name]
+            parsed = header(wm[name])
+            tensors = parsed[0] if isinstance(parsed, tuple) else parsed
+            enc = tensors[name]
             prof[key] = int(enc["data_offsets"][1] - enc["data_offsets"][0])
         except Exception:
             pass
@@ -443,13 +449,17 @@ def model_profile(index: Any) -> dict:
         # 这个倍数由 dtype 决定，不是经验值 —— 所以从 header 里读 dtype，
         # 而不是写死 2。
         prof["engram_bytes"] = int(_materialise_ratio(header, wm, "engram") * float(eng))
-    routed = next((name for name in wm if ".ffn.experts." in name), None)
+    routed = next((name for name in wm if any(m in name for m in expert_markers)), None)
     if routed is None:
         prof["expert_bytes"] = 0
     else:
         layer = _layer_of(routed)
-        expert = int(routed.split(".experts.", 1)[1].split(".", 1)[0])
-        prof["expert_bytes"] = int(index.expert_blob_bytes(layer, expert))
+        if layer is None:
+            raise RuntimeError(f"model_profile: cannot find the layer index of {routed!r}")
+        # One expert's bytes, from the index: identical for DeepSeek's per-expert tensor
+        # sets and for a packed layout, because the index slices both the same way.
+        slot_bytes = getattr(index, "expert_slot_bytes", None)
+        prof["expert_bytes"] = int(slot_bytes() if slot_bytes else index.expert_blob_bytes(layer, 0))
     # MTP / DSpark draft stages: three small decoders plus the markov head. Only
     # counted when the tier enables speculation, because they cost VRAM that the
     # resident layers would otherwise use.

@@ -547,7 +547,7 @@ def detect_adapter_kind(model_dir: str | Path | None) -> str:
             if mt.startswith("qwen3_5") or mt.startswith("qwen3.5"):
                 return "hf_qwen3_5"
         return "hf_deepseek_v41"
-    if any(directory.glob("*.gguf")):
+    if (directory.is_file() and directory.suffix.lower() == ".gguf") or any(directory.glob("*.gguf")):
         return "gguf"
     return "unknown"
 
@@ -559,7 +559,7 @@ def _adapter_support(adapter: str, model_dir: str | Path | None) -> tuple[bool, 
     if kind == "hf_qwen3_5":
         return True, None
     if kind == "gguf":
-        return False, "GGUF adapter is reserved (see tinyinfer.adapters.open_adapter)"
+        return True, None
     if kind == "unknown":
         return False, "unrecognized checkpoint layout (need model.safetensors.index.json)"
     return False, f"adapter {kind!r} is not implemented"
@@ -925,10 +925,7 @@ class QwenBackend(BaseBackend):
 class TinyModelBackend(BaseBackend):
     """Backend that drives tinyinfer.model.TinyModel through an adapter.
 
-    The checkpoint layout and weights come from
-    tinyinfer.adapters.open_adapter(): HF safetensors for deepseek_v41 is the
-    implemented adapter, GGUF is reserved (open_adapter reports it as not
-    implemented and the server surfaces a clear 501).
+    Checkpoint layout and weights come from tinyinfer.adapters.open_adapter().
 
     Tiers: "conservative" is the plain PyTorch reference path; "balanced"
     additionally streams routed experts through tinyinfer.loading.ExpertStore
@@ -1118,21 +1115,15 @@ class TinyModelBackend(BaseBackend):
                 status_code=503,
                 code="model_not_loaded",
             )
-        if not self.model_dir.is_dir():
+        if not self.model_dir.exists():
             raise BackendError(
                 f"model directory not found: {self.model_dir}",
                 status_code=503,
                 code="model_not_loaded",
             )
         kind = detect_adapter_kind(self.model_dir)
-        if self.requested_adapter == "gguf" or kind == "gguf":
-            raise BackendError(
-                "the GGUF adapter is reserved but not implemented yet "
-                "(tinyinfer.adapters.open_adapter reports GGUF as planned); "
-                "use an HF safetensors checkpoint",
-                status_code=501,
-                code="adapter_not_implemented",
-            )
+        if kind == "gguf" and self.requested_adapter in ("auto", "gguf"):
+            return
         if self.requested_adapter not in ("auto", "hf", "hf_deepseek_v41", "deepseek_v41"):
             raise BackendError(
                 f"adapter {self.requested_adapter!r} is not implemented",
@@ -1199,7 +1190,10 @@ class TinyModelBackend(BaseBackend):
             # and 73-97s for a 12-token prompt against ~51s in-process (analysis.md 27).
             layer_ids = None if self.layers is None else list(self.layers)
             if self._tokenizer is None:
-                self._tokenizer = self._load_tokenizer()
+                if callable(load_tokenizer := getattr(adapter, "load_tokenizer", None)):
+                    self._tokenizer = load_tokenizer()
+                else:
+                    self._tokenizer = self._load_tokenizer()
             expert_store = self._make_expert_store(store)
             from .engine import Engine
 
@@ -3593,7 +3587,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--adapter",
         default="auto",
         choices=("auto", "hf_deepseek_v41", "gguf"),
-        help="checkpoint adapter (GGUF is reserved)",
+        help="checkpoint adapter",
     )
     parser.add_argument(
         "--tier",

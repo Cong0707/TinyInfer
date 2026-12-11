@@ -23,6 +23,13 @@ import threading
 import time
 from typing import Any, Iterable
 
+# Checkpoint dtype tags -> torch dtypes. These are the names safetensors writes, so the
+# table is a format vocabulary, not a tuning choice.
+_SLOT_DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32",
+                "F8_E4M3": "float8_e4m3fn", "F8_E8M0": "float8_e8m0fnu",
+                "I8": "int8", "U8": "uint8", "I32": "int32", "I64": "int64",
+                "BOOL": "bool"}
+
 
 class ExpertTierManager:
     """一块卡上专家数据的完整生命周期。"""
@@ -96,6 +103,10 @@ class ExpertTierManager:
             return 0
         if self.slots is None or not self.slots.slots:
             raise RuntimeError(f"layer {layer}: expert supply requires a planned slot pool")
+        # Allocate the arena on first use. The pool is sized by the plan, so this is a
+        # one-time allocation of an already-decided byte count -- and doing it here means a
+        # model that only asks the tier manager for experts still gets a working pool.
+        self.slots.ensure_allocated()
         with self._lock:
             self._drain_sources_locked(wait=False)
             with self.slots._lock:
@@ -178,8 +189,42 @@ class ExpertTierManager:
             return None
         return self.slots.slot_table(self.n_layers, self.n_experts)
 
+    def leased_arena(self, layer: int, experts):
+        """Get arena row indices while a read lease protects these experts."""
+        slots = self.slots
+        if slots is None or len(slots._arena) != 1:
+            return None
+        indices = [slots._by_key[(layer, expert)] for expert in experts]
+        return slots._arena[0], indices
+
+    def views(self, layer: int, experts) -> dict[int, dict]:
+        """Per-expert tensors for experts this layer already holds a read lease on.
+
+        Caller contract: it has called ready() for exactly these experts, so the slots are
+        DMA-ready and protected. Each returned tensor is a view into slot memory; it is
+        valid until release().
+        """
+        if self.slots is None:
+            raise RuntimeError("expert views require a planned slot pool")
+        self.slots.table_flush(layer)
+        import torch
+
+        out = {}
+        for expert in experts:
+            index = self.slots._by_key.get((int(layer), int(expert)))
+            if index is None:
+                raise RuntimeError(f"layer {layer}: expert {expert} is not resident")
+            blob = self.index.expert_blob(int(layer), int(expert))
+            buffer = self.slots.buffer(index)
+            views = {}
+            for short, slot in blob.tensors.items():
+                dtype = getattr(torch, _SLOT_DTYPES.get(slot.dtype, "uint8"))
+                flat = buffer[slot.dest_offset:slot.dest_offset + slot.nbytes].view(dtype)
+                views[short] = flat.view(slot.shape)
+            out[int(expert)] = views
+        return out
+
     def layer_begin(self) -> None:
-        """一层开始：它要用的专家从这一刻起不许被别的层顶掉。"""
         # 请求的保护在 ready/release 或取消事务时解除，不随层切换清空。
         # 告诉预热线程「我在忙」：它会在下一个 chunk 之前让路。
         # 注意不在每层结束时清掉 —— 层间没有真正的空档，一轮 40 层连着跑，
@@ -281,7 +326,7 @@ class ExpertTierManager:
             for g in range(_groups):
                 if stop.is_set():
                     return
-                for layer in range(self.n_layers):
+                for layer in range(worker, self.n_layers, max(1, threads)):
                     if stop.is_set():
                         return
                     lo = g * _GRP

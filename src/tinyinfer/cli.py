@@ -47,7 +47,7 @@ def _add_backend_args(parser: argparse.ArgumentParser) -> None:
         "--adapter",
         default="auto",
         choices=("auto", "hf_deepseek_v41", "gguf"),
-        help="checkpoint adapter (GGUF is reserved)",
+        help="checkpoint adapter",
     )
 
 
