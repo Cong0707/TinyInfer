@@ -14,7 +14,7 @@ LAYERS = [0, 1, 2, 3, 4]
 
 
 def build(gpu_layers=None, slots=48, head_cpu=True):
-    eng = Engine(MODEL, tier=OptLevel.BALANCED, device="cuda", layers=LAYERS, gpu_layers=gpu_layers)
+    eng = Engine(MODEL, tier=OptLevel.AGGRESSIVE, device="cuda", layers=LAYERS, gpu_layers=gpu_layers)
     if eng.expert_store is not None and slots != 48:
         # rebuild the store with the requested slot count
         eng.expert_store.close()

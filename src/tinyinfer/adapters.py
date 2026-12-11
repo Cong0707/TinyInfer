@@ -500,7 +500,8 @@ class GGUFQwen4Adapter(HFQwen4Adapter):
     """Qwen4 architecture using GGUF compressed weights and engine storage."""
 
     name = "qwen4_moe_gguf"
-    allows_balanced_streaming = True
+    # Routed experts are supplied by TinyInfer's streamed expert store.
+    allows_balanced_streaming = False
     supports_cuda_graph = False
 
     def __init__(self, model_dir, *, store=None):

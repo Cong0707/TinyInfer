@@ -184,6 +184,16 @@ class Engine:
             self._engine_lock.release()
             self._engine_lock = None
 
+    def _abort_init(self, message: str):
+        """Release the process-wide engine lock when a preflight check rejects startup."""
+        lock = getattr(self, "_engine_lock", None)
+        if lock is not None:
+            try:
+                lock.release()
+            finally:
+                self._engine_lock = None
+        raise RuntimeError(message)
+
     def __enter__(self) -> "Engine":
         return self
 
@@ -228,11 +238,54 @@ class Engine:
         self.family = (getattr(self.adapter, "family", "")
                        or self.adapter.load_config().arch_family())
         self.cfg = self.adapter.load_config()
+        self.max_layers = self.cfg.n_layers if max_layers is None else min(max_layers, self.cfg.n_layers)
+        self.allow_missing_layers = allow_missing_layers
+        if isinstance(tier, str):
+            from .tiers import plan as _tier_plan
+            tier = _tier_plan(OptLevel[tier.upper()])
+        self.tier = plan(tier) if isinstance(tier, OptLevel) else tier
         from .capacity import Capacity as _Capacity
 
         self.capacity = (_Capacity.from_spec(capacity) if capacity is not None
                          else self._capacity_from_adapter(self.adapter))
         self.store = self.adapter.store
+        # Reference/baseline tiers never use TinyInfer's out-of-core path. Reject an
+        # oversized full checkpoint from tensor headers before GPU probing, calibration,
+        # pinned-host-pool claims, or expert cache construction. A selected-layer test is
+        # intentionally exempt: it is not a whole-checkpoint performance benchmark.
+        _full_run = (layers is None
+                     and (max_layers is None or max_layers >= self.cfg.n_layers))
+        self._full_checkpoint_requested = _full_run
+        if _full_run and self.tier.level < OptLevel.AGGRESSIVE:
+            _weight_map = getattr(self.store, "weight_map", None)
+            _tensor_nbytes = getattr(self.store, "tensor_nbytes", None)
+            if not _weight_map or not callable(_tensor_nbytes):
+                self._abort_init(
+                    f"tier {self.tier.level.name} requires a verifiable full-resident "
+                    "checkpoint; this store cannot report tensor payload bytes")
+            _payload = sum(int(_tensor_nbytes(name)) for name in _weight_map)
+            _reserve = 2 * (1 << 30)
+            _resource = "RAM" if self.device == "cpu" else "VRAM"
+            _budget = (self.capacity.ram_bytes if self.device == "cpu"
+                       else self.capacity.vram_bytes)
+            if _payload + _reserve > _budget:
+                self._abort_init(
+                    f"tier {self.tier.level.name} is a full-resident baseline with no "
+                    f"layer/expert streaming: checkpoint tensors require "
+                    f"{_payload / (1 << 30):.1f} GiB plus a 2.0 GiB runtime reserve, "
+                    f"against {_budget / (1 << 30):.1f} GiB of stated {_resource}. "
+                    "Use AGGRESSIVE for TinyInfer streaming benchmarks; run "
+                    "vLLM/llama.cpp/DeepInfer/DSpark separately for their baselines.")
+        if (_full_run and self.tier.level < OptLevel.AGGRESSIVE
+                and int(getattr(self.cfg, "n_routed_experts", 0) or 0) > 0):
+            self._abort_init(
+                f"tier {self.tier.level.name} has no verified full-resident MoE executor "
+                "in TinyInfer; this adapter would load routed experts on demand. Use "
+                "AGGRESSIVE for TinyInfer, or the native vLLM/llama.cpp/DeepInfer/DSpark "
+                "runner for its mainstream baseline")
+        if self.tier.level < OptLevel.AGGRESSIVE and expert_store is not None:
+            self._abort_init(
+                f"tier {self.tier.level.name} cannot use TinyInfer ExpertStore streaming")
         # Every visible card is probed and pooled, unconditionally. There is no separate
         # single-GPU code path: one card is simply the case where the device list has one
         # entry, so placement, addressing and the expert slot split all run the same code
@@ -282,16 +335,6 @@ class Engine:
                 _p = getattr(tokenizer, "eos_token_id", None)
             if _p is not None:
                 self.pad_id = int(_p)
-        # The contract is checked ONCE, here, so a half-wired model fails at the door with
-        # a list of what it is missing instead of at layer 23 with an AttributeError.
-        from .protocol import check_adapter
-
-        check_adapter(self.adapter)
-        # tier first: the hardware plan reserves MTP when the tier enables speculation
-        if isinstance(tier, str):
-            from .tiers import plan as _tier_plan
-            tier = _tier_plan(OptLevel[tier.upper()])
-        self.tier = plan(tier) if isinstance(tier, OptLevel) else tier
         if __import__("os").environ.get("TI_DETERMINISTIC") == "1":
             torch.use_deterministic_algorithms(True, warn_only=True)
             torch.backends.cudnn.deterministic = True
@@ -576,6 +619,18 @@ class Engine:
         else:
             self.hw_plan = None
         if self.hw_plan is not None:
+            if (self._full_checkpoint_requested
+                    and self.tier.level < OptLevel.AGGRESSIVE):
+                if (self.hw_plan.resident < self.max_layers
+                        or self.hw_plan.stream_layers):
+                    self._abort_init(
+                        f"tier {self.tier.level.name} prohibits layer streaming, but the "
+                        f"planner only fits {self.hw_plan.resident}/{self.max_layers} "
+                        "layers resident; use AGGRESSIVE for TinyInfer streaming")
+                if gpu_layers is not None and gpu_layers < self.max_layers:
+                    self._abort_init(
+                        f"tier {self.tier.level.name} is full-resident; gpu_layers={gpu_layers} "
+                        f"would stream {self.max_layers - gpu_layers} layers")
             print(f"[tinyinfer] {self.hw_plan.reason}", flush=True)
             print("[tinyinfer] layout: %d 层常驻 / %d 层流式，%d 个专家槽位"
                   % (self.hw_plan.resident, self.hw_plan.stream_layers,
@@ -599,7 +654,7 @@ class Engine:
         if _kv is not None:
             self._model_cache = _kv
         if (expert_store is None and self.cfg.n_routed_experts > 0
-                and self.hw_plan is not None and self.tier.level >= OptLevel.BALANCED):
+                and self.hw_plan is not None and self.tier.level >= OptLevel.AGGRESSIVE):
             # production tiers own their ExpertStore (RAM cache + VRAM slots)
             try:
                 from .loading import ExpertStore
@@ -748,8 +803,6 @@ class Engine:
                         _st.slots = None
                 except Exception:
                     pass
-        self.max_layers = self.cfg.n_layers if max_layers is None else min(max_layers, self.cfg.n_layers)
-        self.allow_missing_layers = allow_missing_layers
         self.prefill_chunk = 2048  # overridden by the hardware plan on cuda
         # TI_PREFILL_CHUNK=1 forces the exactly reference-matching prefill path (each
         # token its own block); the planner's chunk is ~0.5% harder but 1.6x faster
@@ -791,57 +844,13 @@ class Engine:
             # the whole layer (measured: 4 x 150ms x 38 layers = 24s of a 29s forward).
             self.small_ops_on_cpu = (small_op_on_cpu(self.gpu_layers, self.max_layers)
                                      and __import__("os").environ.get("TI_HC_GPU") != "1")
-        planned_balanced = (self.tier.level == OptLevel.BALANCED
-                            and getattr(self.adapter, "allows_balanced_streaming", False))
-        if self.device != "cpu" and self.tier.level < OptLevel.AGGRESSIVE and not planned_balanced:
-            # Reference-project behaviour: put the whole model on the device, like vLLM --
-            # no streaming, no partial residency. The original comment assumed "if it does
-            # not fit, the OOM is the answer", but on Windows WDDM does not fail: it pages
-            # the overflow out to system RAM and keeps going. A 40-layer run on this 8GB
-            # card happily reported 13.27GB allocated against 7.93GB of VRAM and ran at
-            # half speed with no error at all, which is the worst of both worlds.
-            # So check the arithmetic up front and refuse, the way a reference stack
-            # would, instead of silently paging.
-            _per_layer = 0
-            try:
-                _per_layer = int((getattr(self, "_model_prof", None) or {}).get("layer_bytes", 0))
-            except Exception:
-                _per_layer = 0
-            # The reference stacks keep the WHOLE checkpoint resident -- every layer and
-            # every routed expert. For DeepSeek-V4.1-Flash that is 40 layers of ~164MB
-            # plus 40 x 384 experts of ~18MB (~281GiB), which is why this tier needs a
-            # machine with hundreds of GiB of device memory. Counting only the layers
-            # would have let an 8GB card "pass" a check that cannot possibly fit.
-            _n_exp = 0
-            _exp_b = 0
-            try:
-                _p = getattr(self, "_model_prof", None) or {}
-                _n_exp = int(getattr(self.cfg, "n_routed_experts", 0) or 0)
-                _exp_b = int(_p.get("expert_bytes", 0))
-            except Exception:
-                _n_exp = _exp_b = 0
-            _expert_total = self.max_layers * _n_exp * _exp_b
-            if _per_layer > 0:
-                _free = self.capacity.vram_bytes
-                # Leave room for the KV cache, the head and the prefill workspace. A flat
-                # 8% was not enough: 6.4GiB of layers against 6.9GiB free passed the test
-                # and still had only ~0.5GiB for a KV cache that needs several GiB on a
-                # long context. Reserve 2GiB outright, which keeps the check honest on a
-                # small card while the large cards this tier targets are unaffected.
-                _budget = int(_free - 2 * 2**30)
-                _need = self.max_layers * _per_layer + _expert_total
-                if _need > _budget:
-                    raise RuntimeError(
-                        f"tier {self.tier.level.name} keeps the whole checkpoint resident "
-                        f"(the reference behaviour: no streaming), and that needs "
-                        f"{_need / 2**30:.0f} GiB "
-                        f"({self.max_layers} layers x {_per_layer / 2**20:.0f} MiB"
-                        f"{f' + {self.max_layers * _n_exp} experts' if _expert_total else ''}) "
-                        f"against {_free / 2**30:.1f} GiB of the stated capacity. "
-                        f"Use OptLevel.AGGRESSIVE, which streams layers and experts.")
+        if self.device != "cpu" and self.tier.level < OptLevel.AGGRESSIVE:
+            # The allocation preflight above and the layout check before host_pool ensure
+            # the resident tiers never inherit an AGGRESSIVE partial-stream layout.
             self.gpu_layers = self.max_layers
-            print(f"[tinyinfer] tier {self.tier.level.name}: all {self.max_layers} layers "
-                  f"resident (no streaming)", flush=True)
+            self.small_ops_on_cpu = False
+            print(f"[tinyinfer] tier {self.tier.level.name}: full-resident reference path "
+                  f"({self.max_layers} layers, no layer/expert streaming)", flush=True)
         self._blocks: dict[int, Block] = {}
         self._last_routing: dict[int, list[int]] = {}
         # expert prefetch is opt-in: with the RAM cache holding ~600 of 15360 experts
@@ -870,7 +879,7 @@ class Engine:
         self.profile = False
         # CPU-side learned expert prefetcher (context tables; ~95% hit rate measured)
         self.predictor = None
-        if self.tier.level >= OptLevel.BALANCED:
+        if self.tier.level >= OptLevel.AGGRESSIVE:
             from .routes import RoutePredictor
             self.predictor = RoutePredictor()
         if tokenizer is not None and self.cfg.engram_layer_ids:
@@ -1634,26 +1643,31 @@ class Engine:
                 getattr(self, _a).clear()
         if self.hashes is not None:
             self.hashes.reset()
+        # Architecture adapters may own all recurrent/attention state in their KV
+        # object (Qwen4) rather than exposing DeepSeek's b.attn object. Reset both
+        # forms without imposing a model-specific attribute contract on every layer.
+        if self._model_cache is not None:
+            self._model_cache = self.adapter.make_kv(0)
         for b in self._blocks.values():
-            if hasattr(b.attn, "reset"):
-                b.attn.reset()
-            # the compressor carries the tail of an incomplete group across chunks; if
-            # it is not cleared a second run from position 0 starts with stale scores
-            comp = getattr(b.attn, "compressor", None)
-            if comp is not None and hasattr(comp, "reset"):
-                comp.reset()
-            idx = getattr(b.attn, "indexer", None)
-            if idx is not None and hasattr(idx, "reset"):
-                idx.reset()
-            # the fp8 weight dequant is cached on the attention object; if the first
-            # forward built it while a streamed layer's weights were still moving in,
-            # every later run inherits those bytes
-            if hasattr(b.attn, "_bf16_cache"):
-                b.attn._bf16_cache = None
-            # _expert_cache 必须清：里面的 Expert 持有的是槽位视图，而 slot 会在
-            # evict 时被别的专家覆盖，留着就是悬空指针（试过不清，服务端每个请求
-            # 都直接失败）。要跨请求复用，得让槽位本身不释放，而不是缓存对象。
-            b.ffn._expert_cache.clear()
+            attn = getattr(b, "attn", None)
+            if attn is not None:
+                if hasattr(attn, "reset"):
+                    attn.reset()
+                comp = getattr(attn, "compressor", None)
+                if comp is not None and hasattr(comp, "reset"):
+                    comp.reset()
+                idx = getattr(attn, "indexer", None)
+                if idx is not None and hasattr(idx, "reset"):
+                    idx.reset()
+                # The fp8 weight dequant is cached on the attention object.
+                if hasattr(attn, "_bf16_cache"):
+                    attn._bf16_cache = None
+            # The DeepSeek reference layer can cache Expert objects backed by slots;
+            # Qwen's GGUF layer routes directly through the engine manager instead.
+            ffn = getattr(b, "ffn", None)
+            expert_cache = getattr(ffn, "_expert_cache", None)
+            if expert_cache is not None:
+                expert_cache.clear()
         # Streaming state is per-forward. Dropping it alone would leave every streamed
         # block's weights pointing into a ring buffer that no longer exists, so restore
         # the CPU references first and let the next forward rebuild the ring.
@@ -2151,12 +2165,17 @@ class Engine:
         blob was read from disk twice and the slot pool (measured 0 hits) was refilled
         with data that was never consumed.
         """
-        b = self.block(layer_id)
-        # RAM only. Staging into VRAM here filled the 24-slot pool with 186 predicted
-        # blobs per token and evicted the very ones the compute thread was about to
-        # use (measured: 2.4k loads, 1 hit). Slots are now H2D staging for the layer
-        # being executed, and this thread just warms the RAM cache ahead of it.
-        b.ffn.prefetch(experts)
+        # Use the adapter-blind store interface: Qwen4 routes through a layer-level
+        # expert_runner, while DeepSeek exposes ffn.prefetch. Both ultimately warm this
+        # same RAM cache; reaching into b.ffn made every Qwen4 GGUF decode after step 1
+        # fail, despite its layer already reporting last_routing() through the protocol.
+        store = getattr(self, "expert_store", None)
+        prefetch = getattr(store, "prefetch", None)
+        if callable(prefetch):
+            try:
+                prefetch(layer_id, experts)
+            except Exception:
+                pass
 
     def _warm_next_layer(self, layer_id: int, experts) -> int:
         """把下一层要用的专家**搬进槽位**（不是只预热 RAM）。

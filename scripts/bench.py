@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/bench.py --model-dir cache/weights --layers 0-5
-    python scripts/bench.py --model-dir cache/weights --max-layers 6 --device cuda --tier balanced
+    python scripts/bench.py --model-dir cache/weights --device cuda --tier aggressive
     python scripts/bench.py --prompt-tokens 128 --decode 16 --gpu-layers 33
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ def main() -> int:
     ap.add_argument("--model-dir", default=str(ROOT / "cache" / "weights"))
     ap.add_argument("--layers", default=None)
     ap.add_argument("--max-layers", type=int, default=None)
-    ap.add_argument("--tier", default="conservative", choices=[l.name.lower() for l in OptLevel])
+    ap.add_argument("--tier", default="aggressive", choices=[l.name.lower() for l in OptLevel])
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--gpu-layers", type=int, default=None)
     ap.add_argument("--head-cpu", action="store_true")

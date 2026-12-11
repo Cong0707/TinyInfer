@@ -140,7 +140,7 @@
 - **位置**：engine.py:151（`tier: OptLevel | TierConfig = OptLevel.AGGRESSIVE`）、server.py:946 / 1767 / 2237 / 2314（`tier: str = "conservative"`）、server.py:3576（CLI 默认 "aggressive"）、server.py:3578（help 文本写 "default: balanced"）
 - **现状**：四个地方四个说法。直接 `Engine(...)` → tier 2（prefetch / 流式 / 槽位全开）；直接 `TinyModelBackend(...)` 或 `build_backend("tiny", ...)` → tier 0（bf16 反量化、无 fp8 GEMM、无预取、`kv_bits=16` 双倍 KV、`expert_cache_gb=4.0`）；CLI → tier 2；CLI help → 说 tier 1。
 - **影响**：tier 0（tiers.py:66-71）就是「plain PyTorch 参考路径」，engine.py:227-231 那条 `TI_TORCH_ONLY` 诊断路径关掉的就是它。**用库 API 起服务会默认跑在参考路径上** —— 这是「代码看起来在、实际没跑」最贵的形态：不是某个开关，是整个优化层。`[确认]`
-- **建议**：把 `TierConfig` 默认值收敛到一处（`tiers.plan()` 的 `level=OptLevel.BALANCED` 默认），所有 backend 构造器去掉 `tier="conservative"`，改成 `tier: str | None = None` + `plan(None)`。server.py:3578 的 help 文本必须改。
+- **建议（已由 2026-12-12 档位契约取代）**：本条针对旧口径；不得把 BALANCED 当默认性能档。CONSERVATIVE=最简单参考路径，BALANCED=无外存流式的全驻留档，AGGRESSIVE=TinyInfer 标准测速档。Engine/基准脚本用 AGGRESSIVE；服务 API 的默认值保持其明确声明的参考路径。CLI help 现已按新语义修正。
 
 ---
 

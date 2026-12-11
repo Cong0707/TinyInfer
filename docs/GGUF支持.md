@@ -6,10 +6,10 @@
 
 ```powershell
 $env:PYTHONPATH = "$PWD/src"
-python scripts/smoke_gguf_full.py "E:/Models/Qwen4-35B-A3B-abliterated-UD-GGUF/UD-Q4_K_M" --capacity "vram=6.8,ram=10" --steps 11
+python scripts/smoke_gguf_full.py "E:/Models/Qwen4-35B-A3B-abliterated-UD-GGUF/UD-Q4_K_M" --tier aggressive --capacity "vram=6.8,ram=10" --steps 32 --repeat 3
 ```
 
-脚本通过适配器从 GGUF 元数据加载分词器，使用 Balanced 档，分别计时预填充和连续解码。每步同步 CUDA 并检查 logits 有限性。reader_bytes 包含同期后台预热的读取，expert_h2d_bytes 统计已提交的专家 H2D 字节。两者均为整段解码累计量。
+脚本通过适配器从 GGUF 元数据加载分词器；性能基准固定为第三档 AGGRESSIVE。先做一次不计时的预热，再跑 3 轮，每轮重置 KV、保留专家槽缓存；因此结果是同进程的热缓存解码，不是冷启动。默认关闭旁路后台预热（`TI_WARM=0`），避免测量期间混入无关磁盘读；AGG 的层/专家流式、槽缓存、预取与 MTP 保持启用。每步同步 CUDA 并检查 logits 有限性，逐轮报告速度、读盘、专家 H2D 和命中计数，汇总中位数及范围。
 
 ## 执行路径
 
@@ -19,8 +19,10 @@ CUDA 线性和选行算子按张量的 GGML 类型分派。浮点权重采用原
 
 ## UD-Q4_K_M 实测
 
+用户提供的长会话截图显示：Qwen4-35B、约 197K 上下文、80 轮、累计处理 10,684,317 个上下文 token，生成 134,973 token；全程加权生成均速 82.0 tok/s，146.6K 上下文处单轮 106.6 tok/s，截图标注上下文缓存复用率 96.8%。这是跨轮长会话/缓存复用成绩；与单 prompt 的短解码 tok/s 不是同一口径，应另列长上下文续聊基准，不直接横向比较。
+
 两片共 912 个张量，主干 40 层。层 0 的五个 GDN 投影与 HF 对照，相对 L2 误差 0.0063–0.0079。PLE 的 IQ4_NL 表包含 160,003,584 行，首尾行及部分哈希头边界行对照 HF 源表的余弦相似度均高于 0.995。
 
 在 RTX 5060 Laptop 上，层 0 八个已驻留专家的逐路投影耗时 0.628 ms，融合算子耗时 0.133 ms。结果为六轮同步计时的中位数，融合输出与逐路计算一致。
 
-同卡 Balanced 档、6.8 GiB 显存和 10 GiB 主存预算、1745 个专家槽，输入 test。两次 11 步解码分别为 3.607 和 3.990 tok/s，输出 token 序列一致。后一次预填充 5.679 s。此前 1781 槽的五步解码分别为 3.176 和 3.302 tok/s。相同预算下另外测了 32 步，预填充 5.769 s，解码 2.604 tok/s，全部 logits 有限。解码阶段共有 10,240 次专家访问，其中 7,682 次显存命中，647 次主存命中，1,911 次按需读盘。专家 H2D 累计 5,034,434,560 字节，读取器累计 4,713,676,800 字节（含后台预热）。完整运行仍低于 10 tok/s，当前环境的因果卷积使用 Transformers 参考实现。
+RTX 5060 Laptop、`vram=6.8,ram=10`、1745 个动态专家槽；AGG 规划为 40/40 层常驻、专家按需经槽位加载。输入 `test` 编码为 1 token；一次不计时预热后，连续测 3 轮、每轮 32 次单 token decode forward；KV 每轮重置，专家缓存跨轮保留，`TI_WARM=0` 关闭旁路后台预热。三轮 prefill 为 0.201/0.234/0.195 s，decode 为 4.320/6.515/6.622 tok/s，中位数 **6.515 tok/s**，范围 4.320–6.622。首轮读盘 4,120,289,280 B，后两轮为 0；三轮专家 H2D 分别为 4,559,478,784 / 4,003,266,560 / 4,003,266,560 B。复用同进程 RAM/VRAM 专家缓存，后两轮报告 2034 次 RAM 命中、0 次读盘。MTP 因当前预算放不下 draft stages 而关闭；`causal_conv1d` 与 `causal_conv1d_update` 仍回退到 Transformers 参考实现。此前 5/11/32 步结果误标为 Balanced，因 tier 与计时协议均不同，不可与本次 AGG 数字直接对比。

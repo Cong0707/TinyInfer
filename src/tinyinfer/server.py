@@ -495,11 +495,12 @@ _TIER_KEYS = ("conservative", "balanced", "aggressive", "extreme")
 
 
 def resolve_tier(tier: str):
-    """Return a tinyinfer.tiers.TierConfig for a supported reference tier.
+    """Return the configured execution profile for the requested tier.
 
-    Only conservative and balanced are wired into the current PyTorch path;
-    aggressive/extreme are accepted by tinyinfer.tiers but need kernels,
-    quantized KV and speculation that the reference driver does not use yet.
+    AGGRESSIVE is TinyInfer's streaming/cache benchmark tier. CONSERVATIVE and
+    BALANCED are full-resident paths and fail fast when the stated VRAM cannot hold
+    the checkpoint; BALANCED is not a claim of vLLM/llama.cpp/DeepInfer/DSpark parity.
+    EXTREME remains opt-in experiment-only.
     """
     from .tiers import OptLevel, plan
 
@@ -518,10 +519,8 @@ def resolve_tier(tier: str):
             f"tier {key!r} is not implemented (no extreme kernels yet); "
             "use 'conservative', 'balanced' or 'aggressive'"
         )
-    # aggressive (level 2) IS wired: the backend constructs the same Engine the CLI does,
-    # so flat streaming / the resident-vs-streamed split apply. It used to be refused here
-    # from when the server only drove the reference driver; that made the HTTP path ~50%
-    # slower than in-process for no reason (analysis.md 27).
+    # AGGRESSIVE (level 2) is TinyInfer's standard measured path: the backend constructs
+    # the same Engine as the CLI and enables its resident/streamed planner and expert cache.
     return plan(level)
 
 
@@ -1240,7 +1239,7 @@ class TinyModelBackend(BaseBackend):
             return None
         except Exception:
             logger.warning(
-                "balanced tier: ExpertStore unavailable; falling back to direct shard reads",
+                "configured tier: ExpertStore unavailable; falling back to direct shard reads",
                 exc_info=True,
             )
             return None
@@ -3593,7 +3592,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--tier",
         default="aggressive",
         choices=("conservative", "balanced", "aggressive"),
-        help="optimization tier for the reference path (default: balanced, i.e. the first",
+        help="execution tier: conservative=simplest reference, balanced=full resident, aggressive=TinyInfer benchmark",
     )
     parser.add_argument(
         "--api-key", default=None, help="comma separated API keys (or TINYINFER_API_KEY)"

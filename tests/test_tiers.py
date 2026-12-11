@@ -15,6 +15,18 @@ def test_level_order():
     assert int(OptLevel.EXTREME) == 3
 
 
+def test_balanced_is_a_nonstreaming_external_baseline_profile():
+    t = plan(OptLevel.BALANCED)
+    assert t.expert_cache_gb == 0
+    assert t.kv_bits == 16
+    assert not t.prefetch
+    assert not t.mtp
+    assert not t.cuda_graph
+    assert not t.async_expert_fetch
+    assert not t.batched_scatter
+    assert not t.slot_arena
+
+
 def test_level2_is_the_engine_tier():
     t = plan(OptLevel.AGGRESSIVE)
     assert t.keep_weights_quantized
@@ -22,7 +34,7 @@ def test_level2_is_the_engine_tier():
     assert t.batched_scatter
     assert t.slot_arena
     assert t.mtp
-    assert t.expert_topk in (0, 4)  # 0 = checkpoint top-6
+    assert t.expert_topk == 0  # preserve the checkpoint's top-k
 
 
 def test_reference_tier_does_not_approximate():

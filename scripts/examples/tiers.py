@@ -1,4 +1,4 @@
-"""Tier comparison: run the same prompt at two optimisation levels.
+"""Run the same prompt under the standard AGGRESSIVE benchmark tier.
 
     PYTHONPATH=src python examples/tiers.py --model <checkpoint dir>
 """
@@ -19,7 +19,7 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     ids = tok.encode(args.prompt, add_special_tokens=False)
-    for level in (OptLevel.BALANCED, OptLevel.AGGRESSIVE):
+    for level in (OptLevel.AGGRESSIVE,):
         eng = Engine.from_hf(args.model, device="cuda", tokenizer=tok, tier=level,
                              allow_missing_layers=True)
         t0 = time.perf_counter()

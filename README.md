@@ -39,6 +39,7 @@ python scripts/predict.py --model <dir>      # 各档显卡的规划表
 | --- | --- | --- | --- | --- |
 | Qwen3.5-0.8B | 1.4 GB bf16 | 24/24 全在卡上 | **180 tok/s** | CUDA graph，输出与参考逐 token 一致 |
 | DeepSeek-V4.1-Flash-1017 | 475.3 GB | 10/40 层 | **1.26 tok/s** | AGGRESSIVE 档，流式 + 专家缓存 |
+| Qwen4-35B-A3B UD-Q4_K_M | 32.8 GiB tensors | 40/40 层 + 1745 动态专家槽 | **6.515 tok/s** | AGG；32 步、三轮热缓存中位数；MTP 未启用 |
 | Qwen3.8-27B | 51.8 GB | 2/64 层 | 逐层读入 | 64 层能逐层读入并跑完一遍，速度未测通 |
 
 Qwen3.5-0.8B 走引擎：同一套代码，`engine.block(i)` 逐层驱动，整步捕获成一张 CUDA graph。
@@ -52,15 +53,16 @@ eager 驱动 49.9 tok/s，捕获后 180.4 tok/s（3.6 倍），十个 token 与 
 
 | 档 | 语义 | 在这台 8GB 卡上 |
 | --- | --- | --- |
-| 0 `CONSERVATIVE` | PyTorch 参考路径，最慢但最容易核对 | 装不下 |
-| 1 `BALANCED` | 开源栈的做法：整个 checkpoint 常驻显存，不流式 | **275 GiB 需求 > 6.9 GiB，明确拒绝** |
-| 2 `AGGRESSIVE` | 本引擎的流式加载 + 专家缓存 + 预取 + MTP | **1.22 tok/s** |
-| 3 `EXTREME` | 在 2 的基础上允许损失精度/能力（跳层、低秩、fast math、KV4） | 更快，但输出不再等价 |
+| 0 `CONSERVATIVE` | 最简单的 PyTorch 参考实现，不加引擎加速 | 不够 VRAM 时明确拒绝 |
+| 1 `BALANCED` | vLLM / llama.cpp / DeepInfer / DSpark 一类的全驻留基线；无 TinyInfer 层/专家外存流式 | 不够 VRAM 时明确拒绝；原生基线需用各自引擎实测 |
+| 2 `AGGRESSIVE` | TinyInfer 标准性能档：权重环、分层加载、专家槽/主存缓存与预取 | **所有引擎性能基准统一用此档** |
+| 3 `EXTREME` | 仅用于新近实验特性（如跳层、低秩、fast math、KV4） | 非标准基线，不与 AGG 混测 |
 
-1 和 2 精度相同、能力相同，区别只在**机制从哪来**：1 是"把模型全放进显存"这条路，
-2 是"显存放不下时怎么跑"。所以 1 在小卡上会直接报错而不是硬撑——Windows 的 WDDM
-遇到超配不会报 OOM，而是把溢出的显存换到内存里，结果是"能跑但慢一半"，这种假象比
-失败更难查。3 是唯一允许牺牲精度的档，损失项都在 `tiers.py` 的 `approximations` 里。
+0 是最朴素、最易核对的参考路径。1 对应主流开源推理栈的全驻留路线，TinyInfer 不把它
+伪装成流式路径，也不声称替代那些引擎：模型及运行时装不下就明确拒绝，应在 vLLM、
+llama.cpp、DeepInfer 或 DSpark 的原生 runner 上测。2 才是 TinyInfer 的引擎基准，允许
+权重环、层流式、专家 RAM/VRAM 缓存和预取；性能数字一律标注 AGGRESSIVE。3 只测实验
+特性，不作为正式比较基线。
 
 ## 用法
 
